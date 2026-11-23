@@ -84,10 +84,16 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     const nonceMatch = csp1.match(/script-src 'self' 'nonce-([A-Za-z0-9+/=]+)'/);
     assert.ok(nonceMatch, `Missing script-src nonce in CSP: ${csp1}`);
     const nonce1 = nonceMatch[1];
-    assert.equal(/script-src[^;]*unsafe-inline/.test(csp1), false);
-    assert.equal(/script-src[^;]*unsafe-eval/.test(csp1), false);
+    assert.equal(csp1.includes("unsafe-inline"), false, `CSP must not contain unsafe-inline: ${csp1}`);
+    assert.equal(csp1.includes("unsafe-eval"), false, `CSP must not contain unsafe-eval: ${csp1}`);
+    assert.ok(csp1.includes(`style-src 'self' 'nonce-${nonce1}'`), `Missing strict style-src nonce in CSP: ${csp1}`);
+    assert.ok(csp1.includes(`style-src-elem 'self' 'nonce-${nonce1}'`), `Missing style-src-elem nonce in CSP: ${csp1}`);
+    assert.ok(csp1.includes("style-src-attr 'none'"), `Missing style-src-attr 'none' in CSP: ${csp1}`);
+    assert.ok(csp1.includes("require-trusted-types-for 'script'"), `Missing Trusted Types in CSP: ${csp1}`);
+    assert.ok(csp1.includes("base-uri 'none'"), `Missing base-uri 'none' in CSP: ${csp1}`);
     assert.equal(h1.headers["x-content-type-options"], "nosniff");
     assert.equal(h1.headers["referrer-policy"], "no-referrer");
+    assert.equal(h1.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
     assert.equal(h1.body.includes('searchParams.set("token"'), false);
     assert.equal(h1.body.includes("/preload.js?token="), false);
     assert.equal(h1.body.includes('searchParams.delete("token")'), true);
@@ -123,6 +129,8 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     assert.equal(cssRes.status, 200);
     assert.match(cssRes.headers["content-type"] || "", /^text\/css\b/i);
     assert.equal(cssRes.headers["x-content-type-options"], "nosniff");
+    assert.equal(cssRes.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
+    assert.equal(cssRes.headers["cross-origin-resource-policy"], "same-origin");
     assert.ok(cssRes.headers["etag"], "GET /ui.css must return ETag");
     assert.equal(cssRes.body, expectedCss);
     const css304 = await daemon.request("GET", "/ui.css", { "If-None-Match": cssRes.headers["etag"] });
@@ -134,6 +142,7 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     assert.equal(jsRes.status, 200);
     assert.match(jsRes.headers["content-type"] || "", /^text\/javascript\b/i);
     assert.equal(jsRes.headers["x-content-type-options"], "nosniff");
+    assert.equal(jsRes.headers["cross-origin-resource-policy"], "same-origin");
     assert.ok(jsRes.headers["etag"], "GET /ui.js must return ETag");
     assert.equal(jsRes.body, expectedJs);
     const js304 = await daemon.request("GET", "/ui.js", { "If-None-Match": jsRes.headers["etag"] });
@@ -224,11 +233,15 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     });
     assert.equal(okWebview.status, 200);
     assert.equal(okWebview.headers["access-control-allow-origin"], "vscode-webview://pane-1");
+    assert.equal(okWebview.headers["cross-origin-resource-policy"], "cross-origin");
 
-    // Token auth checks
+    // Token auth checks (strict X-Sidecar-Token header on ALL /api/* routes including /api/events)
     assert.equal((await daemon.request("GET", "/api/state")).status, 401);
     assert.equal((await daemon.request("GET", "/api/state", { "X-Sidecar-Token": "wrong" })).status, 401);
     assert.equal((await daemon.request("GET", `/api/state?token=${encodeURIComponent(daemon.token)}`)).status, 401);
+    assert.equal((await daemon.request("GET", "/api/events")).status, 401);
+    assert.equal((await daemon.request("GET", "/api/events", { "X-Sidecar-Token": "wrong" })).status, 401);
+    assert.equal((await daemon.request("GET", `/api/events?token=${encodeURIComponent(daemon.token)}`)).status, 401);
   });
 
   await t.test("Daemon CRUD, GAP-04 400 rejection, SSE validation, and /_sidecar/new-conversation", async () => {
@@ -494,11 +507,18 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     assert.equal(upTrav.status, 400);
   });
 
-  await t.test("GAP-17: live SSE /api/events emits accountMemoryContent & diagnostics on init and broadcast, and ui.html wires EventSource", async () => {
+  await t.test("GAP-17 & P3 #22: live SSE /api/events enforces header auth, emits snapshots on init and broadcast, and ui.js uses fetch SSE + pagehide", async () => {
     const http = require("node:http");
     const wsSse = env.makeWorkspace("daemon-sse");
     db.createProject({ name: "SSE Proj", workspacePath: wsSse });
     const auth = { "X-Sidecar-Token": daemon.token };
+
+    // P3 #22: ?token= query authentication on /api/events MUST be rejected with HTTP 401
+    const queryAuthRejected = await daemon.request(
+      "GET",
+      `/api/events?token=${encodeURIComponent(daemon.token)}&workspacePath=${encodeURIComponent(wsSse)}`
+    );
+    assert.equal(queryAuthRejected.status, 401, "GET /api/events?token= without X-Sidecar-Token header must return 401");
 
     // Set account memory first so initial SSE frame carries it
     const acctRes = await daemon.request("POST", "/api/memory/save-account", auth, {
@@ -523,8 +543,12 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     const sseReq = http.request({
       hostname: "127.0.0.1",
       port: daemon.port,
-      path: `/api/events?token=${encodeURIComponent(daemon.token)}&workspacePath=${encodeURIComponent(wsSse)}`,
-      method: "GET"
+      path: `/api/events?workspacePath=${encodeURIComponent(wsSse)}`,
+      method: "GET",
+      headers: {
+        "X-Sidecar-Token": daemon.token,
+        Accept: "text/event-stream"
+      }
     });
 
     let sseResRef = null;
@@ -606,8 +630,12 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     const uReq = http.request({
       hostname: "127.0.0.1",
       port: daemon.port,
-      path: `/api/events?token=${encodeURIComponent(daemon.token)}`,
-      method: "GET"
+      path: "/api/events",
+      method: "GET",
+      headers: {
+        "X-Sidecar-Token": daemon.token,
+        Accept: "text/event-stream"
+      }
     });
     let uResRef = null;
     let uBuf = "";
@@ -656,13 +684,19 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
       try { uResRef?.destroy(); } catch {}
     }
 
-    // 3. ui.js EventSource wiring & cleanup assertions
+    // 3. ui.js header-authenticated fetch() SSE & bfcache-safe pagehide assertions
     const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
-    assert.ok(uiJs.includes("new EventSource("));
+    assert.equal(uiJs.includes("new EventSource("), false, "ui.js must not use EventSource");
+    assert.equal(uiJs.includes("beforeunload"), false, "ui.js must not register beforeunload (blocks bfcache)");
+    assert.equal(/[?&]token=/.test(uiJs), false, "ui.js must never construct ?token= query URLs");
+    assert.equal(/\.set\(\s*["']token["']/.test(uiJs), false, "ui.js must never set token query params");
     assert.ok(uiJs.includes("/api/events"));
-    assert.ok(uiJs.includes('addEventListener("snapshot"'));
+    assert.ok(uiJs.includes('Accept: "text/event-stream"'));
+    assert.ok(uiJs.includes('"X-Sidecar-Token"'));
+    assert.ok(uiJs.includes("res.body.getReader"));
     assert.ok(uiJs.includes("closeStateSse"));
-    assert.ok(uiJs.includes('window.addEventListener("beforeunload", closeStateSse)'));
+    assert.ok(uiJs.includes('window.addEventListener("pagehide", closeStateSse)'));
+    assert.ok(uiJs.includes('window.addEventListener("pagehide", stopWorkingTimer)'));
   });
 
   await t.test("GAP-21: static ARIA tablist/tab roles, no openUri, renderSafeSnippet XSS/mark handling, and killed-worker steer guard", () => {
@@ -839,5 +873,112 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
 
     const ragSkillMd = fs.readFileSync(path.join(env.REPO_ROOT, "skills", "contextual-rag-curator", "SKILL.md"), "utf8");
     assert.ok(ragSkillMd.includes("45 MB") && ragSkillMd.includes("200 MB"));
+  });
+
+  await t.test("M1-M3 UI Overhaul & Security Finalization regression suite (CSP, daemon, HTML, CSS, JS)", async () => {
+    const uiDir = path.join(env.REPO_ROOT, "sidecars", "project_hub");
+    const daemonSrc = fs.readFileSync(path.join(uiDir, "daemon.cjs"), "utf8");
+    const uiHtml = fs.readFileSync(path.join(uiDir, "ui.html"), "utf8");
+    const uiCss = fs.readFileSync(path.join(uiDir, "ui.css"), "utf8");
+    const uiJs = fs.readFileSync(path.join(uiDir, "ui.js"), "utf8");
+
+    // 1. Strict CSP & daemon.cjs hardening (P3 #19, #20, #22)
+    const htmlRes = await daemon.request("GET", "/ui.html");
+    assert.equal(htmlRes.status, 200);
+    const csp = htmlRes.headers["content-security-policy"] || "";
+    const nonce = csp.match(/script-src 'self' 'nonce-([A-Za-z0-9+/=]+)'/)?.[1];
+    assert.ok(nonce, `Missing script-src nonce in CSP: ${csp}`);
+    assert.equal(csp.includes("unsafe-inline"), false, `CSP must not include unsafe-inline: ${csp}`);
+    assert.equal(csp.includes("unsafe-eval"), false, `CSP must not include unsafe-eval: ${csp}`);
+    assert.ok(csp.includes(`style-src 'self' 'nonce-${nonce}'`));
+    assert.ok(csp.includes(`style-src-elem 'self' 'nonce-${nonce}'`));
+    assert.ok(csp.includes("style-src-attr 'none'"));
+    assert.ok(csp.includes("require-trusted-types-for 'script'"));
+    assert.ok(csp.includes("base-uri 'none'"));
+    assert.equal(htmlRes.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
+
+    const assetRes = await daemon.request("GET", "/ui.css");
+    assert.equal(assetRes.headers["cross-origin-resource-policy"], "same-origin");
+    assert.equal(assetRes.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
+
+    const injectStart = daemonSrc.indexOf("function injectSidecarBootstrap(");
+    const injectEnd = daemonSrc.indexOf("function decodeHeaderText(");
+    assert.ok(injectStart > 0 && injectEnd > injectStart);
+    const injectBody = daemonSrc.slice(injectStart, injectEnd);
+    assert.equal(injectBody.includes("/<script\\b"), false, "Legacy regex <script> nonce rewriting must be removed");
+    assert.equal(injectBody.includes("/<style\\b"), false, "Legacy regex <style> nonce rewriting must be removed");
+    assert.ok(injectBody.includes('replaceAll("__CSP_NONCE__"'), "Literal __CSP_NONCE__ placeholder replacement must remain");
+    assert.equal(daemonSrc.includes("allowQueryToken"), false, "allowQueryToken query-auth backdoor must be removed");
+    assert.equal(daemonSrc.includes("'unsafe-inline'"), false, "daemon.cjs must not emit 'unsafe-inline' in CSP");
+
+    // 2. ui.html invariants (M2-B)
+    assert.equal(/\bstyle\s*=/i.test(uiHtml), false, "ui.html must have zero inline style= attributes");
+    assert.equal(/<style\b/i.test(uiHtml), false, "ui.html must have zero <style> tags");
+    assert.equal(/\bon[a-z]+\s*=/i.test(uiHtml), false, "ui.html must have zero inline on*= event handlers");
+    const htmlScripts = [...uiHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    assert.equal(htmlScripts.length, 2, "ui.html must have zero inline <script> blocks (only /preload.js and /ui.js)");
+    for (const m of htmlScripts) {
+      assert.ok(/\bsrc=/i.test(m[1]));
+      assert.equal(m[2].trim(), "");
+    }
+    assert.ok(uiHtml.includes('<meta name="text-scale" content="scale">'), "Missing text-scale meta tag");
+    for (const requiredId of [
+      "initial-loading",
+      "dlg-confirm",
+      "toast-region",
+      "set-theme-mode",
+      "settings-sticky-bar",
+      "topbar-overflow-menu"
+    ]) {
+      assert.ok(uiHtml.includes(`id="${requiredId}"`), `ui.html missing #${requiredId}`);
+    }
+    assert.equal((uiHtml.match(/<ul\b/gi) || []).length, 14, "ui.html must have 14 semantic <ul> lists");
+    assert.equal(
+      (uiHtml.match(/<select\b[^>]*data-model-catalog\b/gi) || []).length,
+      8,
+      "ui.html must have 8 data-model-catalog <select> elements"
+    );
+
+    // 3. ui.css invariants (M2-A)
+    assert.ok(uiCss.includes("@layer"), "ui.css missing @layer cascade architecture");
+    assert.ok(uiCss.includes("@container"), "ui.css missing @container queries");
+    assert.ok(uiCss.includes("@starting-style"), "ui.css missing @starting-style");
+    assert.ok(uiCss.includes("transition-behavior: allow-discrete"), "ui.css missing transition-behavior: allow-discrete");
+    assert.match(uiCss, /@media\s*\(forced-colors:\s*active\)/, "ui.css missing forced-colors media query");
+    assert.match(uiCss, /@media\s*\(prefers-contrast:\s*more\)/, "ui.css missing prefers-contrast: more media query");
+    assert.equal(/font-size:\s*[0-9.]+px\b/i.test(uiCss), false, "ui.css must have zero px font-size declarations");
+    assert.equal(/\.stats-row\b/.test(uiCss), false, "ui.css must have zero legacy .stats-row rules");
+    assert.equal(uiCss.includes("color-mix(in srgb"), false, "ui.css must use oklch instead of color-mix(in srgb)");
+    assert.ok(uiCss.includes("--warn-light: #825600"), "ui.css missing WCAG AA #825600 light warn token");
+    assert.match(uiCss, /\.badge\.warn\s*\{[^}]*color:\s*var\(--ph-warn\)/, ".badge.warn must bind color to --ph-warn (#825600 in light mode)");
+    assert.ok(uiCss.includes(':root[data-theme-mode="light"]'), "ui.css missing explicit light theme selector");
+
+    // 4. ui.js invariants (M2-C & M3)
+    assert.equal(/\bopenThreadDetail\s*\(/.test(uiJs), false, "ui.js must have zero openThreadDetail() calls");
+    const enterHandlerStart = uiJs.indexOf('document.addEventListener("keydown"');
+    const enterHandlerEnd = uiJs.indexOf("function openNewProjectDialog(");
+    assert.ok(enterHandlerStart > 0 && enterHandlerEnd > enterHandlerStart);
+    const enterHandlerSrc = uiJs.slice(enterHandlerStart, enterHandlerEnd);
+    const composingIdx = enterHandlerSrc.indexOf("e.isComposing");
+    const preventIdx = enterHandlerSrc.indexOf("e.preventDefault()");
+    assert.ok(composingIdx > 0 && preventIdx > composingIdx, "IME isComposing guard must run before e.preventDefault()");
+
+    for (const requiredToken of [
+      "MODEL_CATALOG",
+      "withButtonBusy",
+      "validateFormControls",
+      "dataset.themeMode",
+      "formatTimestampEl",
+      "snippetSpans",
+      "application/octet-stream"
+    ]) {
+      assert.ok(uiJs.includes(requiredToken), `ui.js missing ${requiredToken}`);
+    }
+
+    const syntaxCheck = spawnSync(process.execPath, ["--input-type=module", "--check"], {
+      input: uiJs,
+      encoding: "utf8"
+    });
+    assert.equal(syntaxCheck.status, 0, `ui.js ES module check failed: ${syntaxCheck.stderr || syntaxCheck.stdout}`);
   });
 });

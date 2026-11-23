@@ -38,9 +38,9 @@ function buildHtmlSecurityHeaders(nonce) {
   const csp = [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}'`,
-    "style-src 'self' 'unsafe-inline'",
+    `style-src 'self' 'nonce-${nonce}'`,
     `style-src-elem 'self' 'nonce-${nonce}'`,
-    "style-src-attr 'unsafe-inline'",
+    "style-src-attr 'none'",
     "img-src 'self' data:",
     "font-src 'self' data:",
     "connect-src 'self'",
@@ -548,18 +548,8 @@ function injectSidecarBootstrap(rawHtml, token, conversationId, nonce) {
   const nonceAttr = safeNonce ? ` nonce="${safeNonce}"` : "";
 
   let html = rawHtml;
-  if (safeNonce) {
-    if (html.includes("__CSP_NONCE__")) {
-      html = html.replaceAll("__CSP_NONCE__", safeNonce);
-    } else {
-      html = html.replace(/<style\b([^>]*)>/gi, (match, attrs) =>
-        /\bnonce=/i.test(attrs) ? match : `<style${attrs}${nonceAttr}>`
-      );
-      html = html.replace(/<script\b([^>]*)>/gi, (match, attrs) => {
-        if (/\bsrc=/i.test(attrs) || /\bnonce=/i.test(attrs)) return match;
-        return `<script${attrs}${nonceAttr}>`;
-      });
-    }
+  if (safeNonce && html.includes("__CSP_NONCE__")) {
+    html = html.replaceAll("__CSP_NONCE__", safeNonce);
   }
 
   const bootstrap = `<script${nonceAttr}>(function(){window.__SIDECAR_TOKEN__=${safeInlineJson(safeToken)};window.__SIDECAR_CONVERSATION_ID__=${safeInlineJson(safeConv)};try{var u=new URL(window.location.href);if(u.searchParams.has("token")){u.searchParams.delete("token");window.history.replaceState(null,"",u.toString());}}catch(e){}})();</script>`;
@@ -1521,12 +1511,10 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, pid: process.pid });
     }
 
-    // Authenticate all /api/* and /_sidecar/* routes
+    // Authenticate all /api/* and /_sidecar/* routes strictly via X-Sidecar-Token header
     if (pathname.startsWith("/api/") || pathname.startsWith("/_sidecar/")) {
       const headerTok = req.headers["x-sidecar-token"];
-      const allowQueryToken = req.method === "GET" && pathname === "/api/events";
-      const queryTok = allowQueryToken ? parsedUrl.searchParams.get("token") : null;
-      const candidate = typeof headerTok === "string" && headerTok ? headerTok : queryTok;
+      const candidate = typeof headerTok === "string" && headerTok ? headerTok : "";
       if (!verifyToken(candidate)) {
         return sendJson(res, 401, { error: "Unauthorized: missing or invalid sidecar token." });
       }

@@ -5381,22 +5381,24 @@ function checkUiAssetHotReload(nextMtime) {
 }
 
 const pinnedUrlWs = (new URLSearchParams(window.location.search).get("workspacePath") || "").trim() || null;
-let sseSource = null;
+let sseAbortController = null;
 let sseConnected = false;
 let sseReconnectTimer = null;
 let sseReconnectDelayMs = 1000;
 let sseTargetWorkspacePath = pinnedUrlWs;
+let sseGeneration = 0;
 let lastSseEventAt = 0;
 let lastSafetyPollAt = 0;
 
 function closeStateSse() {
+  sseGeneration += 1;
   if (sseReconnectTimer) {
     clearTimeout(sseReconnectTimer);
     sseReconnectTimer = null;
   }
-  if (sseSource) {
-    try { sseSource.close(); } catch {}
-    sseSource = null;
+  if (sseAbortController) {
+    try { sseAbortController.abort(); } catch {}
+    sseAbortController = null;
   }
   sseConnected = false;
 }
@@ -5419,53 +5421,150 @@ function applySnapshotData(data) {
   renderAll();
 }
 
+function dispatchSseFrame(eventName, dataLines) {
+  if (!dataLines || dataLines.length === 0) return;
+  const eventType = eventName || "message";
+  const payload = dataLines.join("\n");
+  if (eventType === "snapshot") {
+    sseConnected = true;
+    sseReconnectDelayMs = 1000;
+    lastSseEventAt = Date.now();
+    try {
+      const snap = JSON.parse(payload);
+      applySnapshotData(snap);
+    } catch {}
+  }
+}
+
+function scheduleSseReconnect(gen, controller) {
+  if (gen !== sseGeneration) return;
+  sseConnected = false;
+  if (sseAbortController === controller) {
+    sseAbortController = null;
+  }
+  const delay = sseReconnectDelayMs;
+  sseReconnectDelayMs = Math.min(sseReconnectDelayMs * 2, 15000);
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null;
+    if (gen !== sseGeneration) return;
+    if (document.visibilityState === "hidden") return;
+    connectStateSse(sseTargetWorkspacePath);
+  }, delay);
+}
+
+async function openStateSseStream(url, controller, gen, authRetried) {
+  try {
+    const headers = { Accept: "text/event-stream" };
+    if (sidecarToken) {
+      headers["X-Sidecar-Token"] = sidecarToken;
+    }
+    const res = await fetch(url, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+      cache: "no-store"
+    });
+    if (gen !== sseGeneration || controller.signal.aborted) return;
+
+    if (res.status === 401) {
+      const refreshed = await refreshSidecarToken();
+      if (gen !== sseGeneration || controller.signal.aborted) return;
+      if (refreshed && !authRetried) {
+        return await openStateSseStream(url, controller, gen, true);
+      }
+      scheduleSseReconnect(gen, controller);
+      return;
+    }
+
+    if (!res.ok || !res.body || typeof res.body.getReader !== "function") {
+      scheduleSseReconnect(gen, controller);
+      return;
+    }
+
+    sseConnected = true;
+    sseReconnectDelayMs = 1000;
+    lastSseEventAt = Date.now();
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let eventName = "";
+    let dataLines = [];
+
+    const processLine = (line) => {
+      if (line === "") {
+        dispatchSseFrame(eventName, dataLines);
+        eventName = "";
+        dataLines = [];
+        return;
+      }
+      if (line.startsWith(":")) {
+        lastSseEventAt = Date.now();
+        return;
+      }
+      const colonIdx = line.indexOf(":");
+      const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+      let val = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+      if (val.startsWith(" ")) val = val.slice(1);
+      if (field === "event") {
+        eventName = val;
+      } else if (field === "data") {
+        dataLines.push(val);
+      }
+    };
+
+    try {
+      while (gen === sseGeneration && !controller.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (gen !== sseGeneration || controller.signal.aborted) break;
+        if (done) {
+          const tail = decoder.decode();
+          if (tail) buffer += tail;
+          if (buffer) {
+            const normalizedTail = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+            for (const line of normalizedTail.split("\n")) {
+              processLine(line);
+            }
+          }
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const holdTrailingCr = buffer.endsWith("\r");
+        let chunkText = holdTrailingCr ? buffer.slice(0, -1) : buffer;
+        chunkText = chunkText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        const lines = chunkText.split("\n");
+        const remainder = lines.pop();
+        buffer = (remainder || "") + (holdTrailingCr ? "\r" : "");
+        for (const line of lines) {
+          processLine(line);
+        }
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+
+    if (gen === sseGeneration && !controller.signal.aborted) {
+      scheduleSseReconnect(gen, controller);
+    }
+  } catch {
+    if (gen === sseGeneration && !controller.signal.aborted) {
+      scheduleSseReconnect(gen, controller);
+    }
+  }
+}
+
 function connectStateSse(targetWs) {
-  if (typeof EventSource !== "function") return;
+  if (typeof fetch !== "function" || typeof AbortController !== "function") return;
   closeStateSse();
+  const gen = sseGeneration;
   const wsParam = targetWs !== undefined ? targetWs : pinnedUrlWs;
   sseTargetWorkspacePath = wsParam || null;
   const qs = new URLSearchParams();
-  if (sidecarToken) qs.set("token", sidecarToken);
   if (wsParam) qs.set("workspacePath", wsParam);
   const url = qs.toString() ? `/api/events?${qs.toString()}` : "/api/events";
-  try {
-    const es = new EventSource(url);
-    sseSource = es;
-    es.addEventListener("open", () => {
-      if (sseSource !== es) return;
-      sseConnected = true;
-      sseReconnectDelayMs = 1000;
-      lastSseEventAt = Date.now();
-    });
-    es.addEventListener("snapshot", (ev) => {
-      if (sseSource !== es) return;
-      sseConnected = true;
-      sseReconnectDelayMs = 1000;
-      lastSseEventAt = Date.now();
-      try {
-        const snap = JSON.parse(ev.data);
-        applySnapshotData(snap);
-      } catch {}
-    });
-    es.addEventListener("error", () => {
-      if (sseSource !== es) return;
-      sseConnected = false;
-      try { es.close(); } catch {}
-      sseSource = null;
-      const delay = sseReconnectDelayMs;
-      sseReconnectDelayMs = Math.min(sseReconnectDelayMs * 2, 15000);
-      sseReconnectTimer = setTimeout(async () => {
-        sseReconnectTimer = null;
-        if (document.visibilityState === "hidden") return;
-        try {
-          await refreshSidecarToken();
-        } catch {}
-        connectStateSse(sseTargetWorkspacePath);
-      }, delay);
-    });
-  } catch {
-    sseConnected = false;
-  }
+  const controller = new AbortController();
+  sseAbortController = controller;
+  void openStateSseStream(url, controller, gen, false);
 }
 
 async function refreshState(incremental) {
@@ -5537,7 +5636,7 @@ refreshState(false)
       initialLoadSettled = true;
       renderAll();
     }
-    if (!sseSource) connectStateSse(pinnedUrlWs);
+    if (!sseAbortController) connectStateSse(pinnedUrlWs);
   });
 
 // Fallback polling: 1.5s when SSE is unavailable/disconnected; slow 15s safety check while SSE is live
@@ -5553,8 +5652,8 @@ setInterval(() => {
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
-    if (!sseConnected && !sseSource) {
-      connectStateSse(pinnedUrlWs);
+    if (!sseConnected && !sseAbortController) {
+      connectStateSse(sseTargetWorkspacePath);
     }
     if (!sseConnected) {
       refreshState(true).catch(() => {});
@@ -5566,7 +5665,14 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-window.addEventListener("beforeunload", closeStateSse);
-window.addEventListener("beforeunload", stopWorkingTimer);
 window.addEventListener("pagehide", closeStateSse);
 window.addEventListener("pagehide", stopWorkingTimer);
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) {
+    if (!sseConnected && !sseAbortController) {
+      connectStateSse(sseTargetWorkspacePath);
+    }
+    refreshState(true).catch(() => {});
+    syncWorkingTimer();
+  }
+});
