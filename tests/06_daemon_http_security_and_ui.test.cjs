@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 const vm = require("node:vm");
 const { createTestEnv } = require("./helpers.cjs");
 
@@ -35,16 +36,44 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     await env.cleanup();
   });
 
-  await t.test("ui.html inline <script> blocks have valid JavaScript syntax", () => {
-    const uiHtml = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.html"), "utf8");
-    const blocks = [...uiHtml.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
-    assert.ok(blocks.length >= 2);
-    for (const m of blocks) {
-      if (m[1].trim()) new Function(m[1]);
+  await t.test("ui.html links external ui.css/preload.js/ui.js cleanly and ui.js is valid ES module syntax", () => {
+    const uiDir = path.join(env.REPO_ROOT, "sidecars", "project_hub");
+    const uiHtml = fs.readFileSync(path.join(uiDir, "ui.html"), "utf8");
+    const uiCss = fs.readFileSync(path.join(uiDir, "ui.css"), "utf8");
+    const uiJs = fs.readFileSync(path.join(uiDir, "ui.js"), "utf8");
+
+    assert.ok(uiCss.trim().length > 0, "ui.css must be non-empty");
+    assert.ok(uiCss.includes(":root"), "ui.css must contain root design tokens");
+    assert.ok(uiJs.trim().length > 0, "ui.js must be non-empty");
+
+    // No inline <style> or non-empty inline <script> blocks remain in ui.html
+    assert.equal(/<style\b/i.test(uiHtml), false, "ui.html must not contain inline <style> blocks");
+    const scriptBlocks = [...uiHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    assert.equal(scriptBlocks.length, 2, "ui.html should have exactly two external <script> tags");
+    for (const m of scriptBlocks) {
+      assert.ok(/\bsrc=/i.test(m[1]), `Expected external script tag, got: <script${m[1]}>`);
+      assert.equal(m[2].trim(), "", "External <script> tags must have empty inline body");
     }
+    assert.equal(/\bon[a-z]+\s*=/i.test(uiHtml), false, "ui.html must have zero inline on*= event handlers");
+
+    // Exact asset links and execution order (/preload.js before /ui.js)
+    const cssIdx = uiHtml.indexOf('<link rel="stylesheet" href="/ui.css">');
+    const preloadIdx = uiHtml.indexOf('<script defer src="/preload.js"></script>');
+    const uiJsIdx = uiHtml.indexOf('<script type="module" src="/ui.js"></script>');
+    assert.ok(cssIdx >= 0, "ui.html missing /ui.css stylesheet link");
+    assert.ok(preloadIdx >= 0, "ui.html missing deferred /preload.js script tag");
+    assert.ok(uiJsIdx >= 0, "ui.html missing module /ui.js script tag");
+    assert.ok(preloadIdx < uiJsIdx, "/preload.js must appear before /ui.js in ui.html");
+
+    // Strict ES module syntax check for ui.js
+    const check = spawnSync(process.execPath, ["--input-type=module", "--check"], {
+      input: uiJs,
+      encoding: "utf8"
+    });
+    assert.equal(check.status, 0, `ui.js failed ES module syntax check: ${check.stderr || check.stdout}`);
   });
 
-  await t.test("HTML CSP rotating nonces, security headers, no ?token= exposure, and /preload.js VM auth (GAP-09)", async () => {
+  await t.test("HTML CSP rotating nonces, security headers, no ?token= exposure, /ui.css & /ui.js ETag/304, and /preload.js VM auth (GAP-09)", async () => {
     const health = await daemon.request("GET", "/health");
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
@@ -64,12 +93,53 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     assert.equal(h1.body.includes('searchParams.delete("token")'), true);
     assert.equal(h1.body.includes("alert(1)"), false);
 
+    let inlineScripts = 0;
     for (const m of h1.body.matchAll(/<script\b([^>]*)>/gi)) {
-      if (!/\bsrc=/i.test(m[1])) assert.ok(m[1].includes(`nonce="${nonce1}"`));
+      if (!/\bsrc=/i.test(m[1])) {
+        inlineScripts++;
+        assert.ok(m[1].includes(`nonce="${nonce1}"`));
+      }
     }
+    assert.equal(inlineScripts, 1, "Served HTML should have exactly 1 nonced inline bootstrap script");
     for (const m of h1.body.matchAll(/<style\b([^>]*)>/gi)) {
       assert.ok(m[1].includes(`nonce="${nonce1}"`));
     }
+
+    // Verify bootstrap nonce script, /ui.css, /preload.js, and /ui.js appear in valid load order
+    const bootstrapIdx = h1.body.indexOf(`<script nonce="${nonce1}">`);
+    const cssLinkIdx = h1.body.indexOf('<link rel="stylesheet" href="/ui.css">');
+    const preloadTagIdx = h1.body.indexOf('<script defer src="/preload.js"></script>');
+    const uiJsTagIdx = h1.body.indexOf('<script type="module" src="/ui.js"></script>');
+    assert.ok(bootstrapIdx >= 0, "Served HTML missing nonced bootstrap script");
+    assert.ok(cssLinkIdx >= 0, "Served HTML missing /ui.css link");
+    assert.ok(preloadTagIdx > bootstrapIdx, "/preload.js must load after inline bootstrap");
+    assert.ok(uiJsTagIdx > preloadTagIdx, "/ui.js module must load after deferred /preload.js");
+
+    // Verify live /ui.css and /ui.js serving + ETag 304 caching
+    const expectedCss = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.css"), "utf8");
+    const expectedJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
+
+    const cssRes = await daemon.request("GET", "/ui.css");
+    assert.equal(cssRes.status, 200);
+    assert.match(cssRes.headers["content-type"] || "", /^text\/css\b/i);
+    assert.equal(cssRes.headers["x-content-type-options"], "nosniff");
+    assert.ok(cssRes.headers["etag"], "GET /ui.css must return ETag");
+    assert.equal(cssRes.body, expectedCss);
+    const css304 = await daemon.request("GET", "/ui.css", { "If-None-Match": cssRes.headers["etag"] });
+    assert.equal(css304.status, 304);
+    assert.equal(css304.headers["etag"], cssRes.headers["etag"]);
+    assert.equal(css304.body, "");
+
+    const jsRes = await daemon.request("GET", "/ui.js");
+    assert.equal(jsRes.status, 200);
+    assert.match(jsRes.headers["content-type"] || "", /^text\/javascript\b/i);
+    assert.equal(jsRes.headers["x-content-type-options"], "nosniff");
+    assert.ok(jsRes.headers["etag"], "GET /ui.js must return ETag");
+    assert.equal(jsRes.body, expectedJs);
+    const js304 = await daemon.request("GET", "/ui.js", { "If-None-Match": jsRes.headers["etag"] });
+    assert.equal(js304.status, 304);
+    assert.equal(js304.headers["etag"], jsRes.headers["etag"]);
+    assert.equal(js304.body, "");
 
     const h2 = await daemon.request("GET", "/ui.html");
     const nonce2 = (h2.headers["content-security-policy"] || "").match(/nonce-([A-Za-z0-9+/=]+)/)[1];
@@ -362,8 +432,9 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     assert.equal(fs.existsSync(autoWtStart.json.thread.worktree_path), true);
     db.manageWorktree(wsWt, { action: "cleanup", threadId: wtTask.thread_id });
 
-    // 4. UI markup parity checks for GAP-14 & GAP-15
+    // 4. UI markup & script parity checks for GAP-14 & GAP-15
     const uiHtml = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.html"), "utf8");
+    const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
     for (const id of [
       'id="set-exec-engine"',
       'id="set-max-mem-chars"',
@@ -382,9 +453,9 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
       assert.ok(uiHtml.includes(id), `ui.html missing ${id}`);
     }
     assert.ok(uiHtml.includes('<option value="worktree">worktree</option>'));
-    assert.ok(uiHtml.includes("Unarchive"));
-    assert.ok(uiHtml.includes("webkitRelativePath"));
-    assert.ok(uiHtml.includes("relativePath:"));
+    assert.ok(uiJs.includes("Unarchive"));
+    assert.ok(uiJs.includes("webkitRelativePath"));
+    assert.ok(uiJs.includes("relativePath:"));
 
     // 5. GAP-16: /api/library/upload preserves relative subpaths, disambiguates collisions, and rejects traversal
     const upA = await daemon.request("POST", "/api/library/upload", auth, {
@@ -585,17 +656,18 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
       try { uResRef?.destroy(); } catch {}
     }
 
-    // 3. ui.html EventSource wiring & cleanup assertions
-    const uiHtml = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.html"), "utf8");
-    assert.ok(uiHtml.includes("new EventSource("));
-    assert.ok(uiHtml.includes("/api/events"));
-    assert.ok(uiHtml.includes('addEventListener("snapshot"'));
-    assert.ok(uiHtml.includes("closeStateSse"));
-    assert.ok(uiHtml.includes('window.addEventListener("beforeunload", closeStateSse)'));
+    // 3. ui.js EventSource wiring & cleanup assertions
+    const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
+    assert.ok(uiJs.includes("new EventSource("));
+    assert.ok(uiJs.includes("/api/events"));
+    assert.ok(uiJs.includes('addEventListener("snapshot"'));
+    assert.ok(uiJs.includes("closeStateSse"));
+    assert.ok(uiJs.includes('window.addEventListener("beforeunload", closeStateSse)'));
   });
 
   await t.test("GAP-21: static ARIA tablist/tab roles, no openUri, renderSafeSnippet XSS/mark handling, and killed-worker steer guard", () => {
     const uiHtml = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.html"), "utf8");
+    const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
 
     // 1. Static ARIA roles on tablist & all 6 tabs
     assert.ok(uiHtml.includes('id="main-tablist" role="tablist"'));
@@ -608,18 +680,19 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
 
     // 2. Non-existent window.sidecar.ui.openUri removed
     assert.equal(uiHtml.includes("openUri"), false, "ui.html must not reference non-existent sidecar.ui.openUri");
+    assert.equal(uiJs.includes("openUri"), false, "ui.js must not reference non-existent sidecar.ui.openUri");
 
     // 3. Killed-worker steer guard throws (preserving input/modal) and disables form controls
-    assert.ok(uiHtml.includes('throw new Error(`Cannot steer killed Swarm worker @${thread.swarm_member_name}.`)'));
-    assert.ok(uiHtml.includes("if (steerInput) steerInput.disabled = isKilledSwarm;"));
-    assert.ok(uiHtml.includes("if (steerBtn) steerBtn.disabled = isKilledSwarm;"));
+    assert.ok(uiJs.includes('throw new Error(`Cannot steer killed Swarm worker @${thread.swarm_member_name}.`)'));
+    assert.ok(uiJs.includes("if (steerInput) steerInput.disabled = isKilledSwarm;"));
+    assert.ok(uiJs.includes("if (steerBtn) steerBtn.disabled = isKilledSwarm;"));
     assert.ok(uiHtml.includes('id="steer-form-hint"'));
 
     // 4. Execute extracted renderSafeSnippet in VM on both setHTML and DOM fallback paths
-    const fnStart = uiHtml.indexOf("function renderSafeSnippet(");
-    const fnEnd = uiHtml.indexOf("function formatElapsedSeconds(");
+    const fnStart = uiJs.indexOf("function renderSafeSnippet(");
+    const fnEnd = uiJs.indexOf("function formatElapsedSeconds(");
     assert.ok(fnStart > 0 && fnEnd > fnStart);
-    const fnSrc = uiHtml.slice(fnStart, fnEnd);
+    const fnSrc = uiJs.slice(fnStart, fnEnd);
 
     // 4a. Native setHTML path preserves <mark> without pre-escaping
     let capturedHtml = null;
