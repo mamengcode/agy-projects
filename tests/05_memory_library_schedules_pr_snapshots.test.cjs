@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { createTestEnv } = require("./helpers.cjs");
@@ -740,5 +741,377 @@ console.log(JSON.stringify({ ok: true }));
     ]);
     assert.equal(bound.detectedRuleFilePaths.length, 4);
     assert.ok(bound.detectedRuleFilePaths.every((p) => fs.existsSync(p)));
+  });
+
+  await t.test("M1-A: searchProjectLibrary snippetSpans preserves unescaped metacharacters and bounds cleanly", () => {
+    const wsSpans = env.makeWorkspace("spans-ws");
+    db.createProject({ name: "Spans Proj", workspacePath: wsSpans, coordinatorConversationId: "coord-spans" });
+    db.updateProjectSettings(wsSpans, { autoPinLibraryTokenThreshold: 50 });
+
+    const xssDoc = [
+      "Header context about safe template rendering.",
+      "Never inject raw <script>alert(\"xss\")</script> or <img onerror=alert(1)> into DOM nodes.",
+      "Always verify <script> tokens remain pure text when highlighting search hits."
+    ].join("\n");
+    db.ingestLibraryItem(wsSpans, {
+      category: "input",
+      filename: "security-notes.md",
+      content: xssDoc,
+      syncEmbeddings: false
+    });
+
+    const res = db.searchProjectLibrary(wsSpans, { query: "script alert", topK: 5 });
+    assert.ok(res.results.length >= 1);
+    const hit = res.results[0];
+    assert.equal(typeof hit.snippet, "string");
+    assert.ok(hit.snippet.includes("<script>alert(\"xss\")</script>"));
+    assert.ok(Array.isArray(hit.snippetSpans) && hit.snippetSpans.length > 0);
+    for (let i = 0; i < hit.snippetSpans.length; i++) {
+      const seg = hit.snippetSpans[i];
+      assert.equal(typeof seg.text, "string");
+      assert.ok(seg.text.length > 0);
+      assert.equal(typeof seg.highlight, "boolean");
+      assert.equal(/<\/?mark\b/i.test(seg.text), false, "no raw <mark> delimiters in snippetSpans");
+      if (i > 0) {
+        assert.notEqual(seg.highlight, hit.snippetSpans[i - 1].highlight, "adjacent spans should be merged");
+      }
+    }
+    const joined = hit.snippetSpans.map((s) => s.text).join("");
+    assert.ok(joined.includes("<script>alert(\"xss\")</script>"), "HTML metacharacters must stay pure unescaped text");
+    assert.equal(joined.includes("&lt;script&gt;"), false, "snippetSpans must not HTML-escape text");
+    assert.ok(hit.snippetSpans.some((s) => s.highlight && /^script$/i.test(s.text)));
+    assert.ok(hit.snippetSpans.some((s) => s.highlight && /^alert$/i.test(s.text)));
+
+    // Direct buildSnippetSpans checks: <mark> stripping + bounded windowing without broken marks
+    const marked = `Intro <mark>highlighted <script>x</script></mark> and stray </mark> plus <mark>unclosed`;
+    const parsedSpans = db.buildSnippetSpans(marked, "", 200);
+    assert.equal(parsedSpans.map((s) => s.text).join(""), "Intro highlighted <script>x</script> and stray  plus unclosed");
+    assert.equal(parsedSpans.some((s) => /<\/?mark\b/i.test(s.text)), false);
+    assert.ok(parsedSpans.some((s) => s.highlight && s.text.includes("<script>x</script>")));
+
+    const longText = `${"alpha ".repeat(80)}<mark>${"beta ".repeat(60)}</mark> targetNeedle ${"gamma ".repeat(80)}`;
+    const bounded = db.buildSnippetSpans(longText, "targetNeedle", 120);
+    const boundedJoined = bounded.map((s) => s.text).join("");
+    assert.ok(boundedJoined.length <= 120, `expected bounded length <= 120, got ${boundedJoined.length}`);
+    assert.equal(/<\/?mark\b/i.test(boundedJoined), false);
+    assert.ok(bounded.some((s) => s.highlight));
+
+    const farMatch = `${"word ".repeat(120)}uniqueBeaconToken ${"tail ".repeat(120)}`;
+    const centered = db.buildSnippetSpans(farMatch, "uniqueBeaconToken", 140);
+    const centeredJoined = centered.map((s) => s.text).join("");
+    assert.ok(centeredJoined.length <= 140);
+    assert.ok(centeredJoined.includes("uniqueBeaconToken"), "window should center around far match");
+    assert.ok(centeredJoined.startsWith("…") && centeredJoined.endsWith("…"));
+  });
+
+  await t.test("M1-A: daemon static assets, CSP __CSP_NONCE__, security headers, 503 fallback, and binary upload", async () => {
+    const uiAssetsDir = path.join(env.tmpRoot, "ui-assets-m1a");
+    fs.mkdirSync(uiAssetsDir, { recursive: true });
+    const daemon = await env.startDaemon({ AGY_UI_ASSETS_DIR: uiAssetsDir });
+    const auth = { "X-Sidecar-Token": daemon.token };
+
+    try {
+      // 1. 503 fallback when ui.html is missing: zero inline style="", nonced <style>, hardened CSP & headers
+      const r503 = await daemon.request("GET", "/ui.html");
+      assert.equal(r503.status, 503);
+      const csp503 = r503.headers["content-security-policy"] || "";
+      const nonce503 = csp503.match(/script-src 'self' 'nonce-([A-Za-z0-9+/=]+)'/)?.[1];
+      assert.ok(nonce503, `Missing nonce in 503 CSP: ${csp503}`);
+      assert.ok(csp503.includes("require-trusted-types-for 'script'"));
+      assert.ok(csp503.includes("base-uri 'none'"));
+      assert.equal(r503.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
+      assert.equal(/\sstyle\s*=/i.test(r503.body), false, "503 fallback must have zero inline style attributes");
+      assert.ok(r503.body.includes(`<style nonce="${nonce503}">`));
+
+      // 2. Absent static assets return clean 404
+      assert.equal((await daemon.request("GET", "/ui.css")).status, 404);
+      assert.equal((await daemon.request("GET", "/ui.js")).status, 404);
+      assert.equal((await daemon.request("GET", "/ui/missing.js")).status, 404);
+
+      // 3. Present static assets (/ui.css, /ui.js, /ui/<name>.js) with weak ETag, 304, headers, and CORP
+      fs.writeFileSync(path.join(uiAssetsDir, "ui.css"), "body { color: #eee; }\n", "utf8");
+      fs.writeFileSync(path.join(uiAssetsDir, "ui.js"), "console.log('ui');\n", "utf8");
+      fs.mkdirSync(path.join(uiAssetsDir, "ui"), { recursive: true });
+      fs.writeFileSync(path.join(uiAssetsDir, "ui", "state.js"), "export const v = 1;\n", "utf8");
+
+      const cssRes = await daemon.request("GET", "/ui.css");
+      assert.equal(cssRes.status, 200);
+      assert.equal(cssRes.headers["content-type"], "text/css; charset=utf-8");
+      assert.equal(cssRes.headers["cache-control"], "no-cache");
+      assert.equal(cssRes.headers["x-content-type-options"], "nosniff");
+      assert.equal(cssRes.headers["referrer-policy"], "no-referrer");
+      assert.equal(cssRes.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
+      assert.equal(cssRes.headers["cross-origin-resource-policy"], "same-origin");
+      assert.match(cssRes.headers["etag"] || "", /^W\/"[0-9a-f]+-[0-9a-f]+"$/);
+      assert.equal(cssRes.body, "body { color: #eee; }\n");
+
+      const css304 = await daemon.request("GET", "/ui.css", { "If-None-Match": cssRes.headers["etag"] });
+      assert.equal(css304.status, 304);
+      assert.equal(css304.body, "");
+      assert.equal(css304.headers["etag"], cssRes.headers["etag"]);
+      assert.equal(css304.headers["cross-origin-resource-policy"], "same-origin");
+
+      const jsRes = await daemon.request("GET", "/ui.js");
+      assert.equal(jsRes.status, 200);
+      assert.equal(jsRes.headers["content-type"], "text/javascript; charset=utf-8");
+      assert.equal(jsRes.headers["cross-origin-resource-policy"], "same-origin");
+
+      const subRes = await daemon.request("GET", "/ui/state.js");
+      assert.equal(subRes.status, 200);
+      assert.equal(subRes.headers["content-type"], "text/javascript; charset=utf-8");
+      assert.equal(subRes.body, "export const v = 1;\n");
+
+      // Cross-origin allowed sidecar scheme switches CORP to cross-origin; loopback stays same-origin
+      const webviewCss = await daemon.request("GET", "/ui.css", { Origin: "vscode-webview://pane-m1a" });
+      assert.equal(webviewCss.status, 200);
+      assert.equal(webviewCss.headers["cross-origin-resource-policy"], "cross-origin");
+      assert.equal(webviewCss.headers["access-control-allow-origin"], "vscode-webview://pane-m1a");
+
+      const loopbackCss = await daemon.request("GET", "/ui.css", { Origin: `http://127.0.0.1:${daemon.port}` });
+      assert.equal(loopbackCss.status, 200);
+      assert.equal(loopbackCss.headers["cross-origin-resource-policy"], "same-origin");
+
+      const preloadSame = await daemon.request("GET", "/preload.js");
+      assert.equal(preloadSame.status, 200);
+      assert.equal(preloadSame.headers["cross-origin-resource-policy"], "same-origin");
+      assert.equal(preloadSame.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
+
+      const apiSame = await daemon.request("GET", "/api/state", auth);
+      assert.equal(apiSame.status, 200);
+      assert.equal(apiSame.headers["cross-origin-resource-policy"], "same-origin");
+
+      const apiWebview = await daemon.request("GET", "/api/state", { ...auth, Origin: "plugin://agy-projects" });
+      assert.equal(apiWebview.status, 200);
+      assert.equal(apiWebview.headers["cross-origin-resource-policy"], "cross-origin");
+
+      // Proxy-prefix routing when mount path contains /ui/ + CORS allow-headers check
+      const proxyApi = await daemon.request("GET", "/proxy/ui/api/state", auth);
+      assert.equal(proxyApi.status, 200);
+      const proxyCss = await daemon.request("GET", "/proxy/ui/ui.css");
+      assert.equal(proxyCss.status, 200);
+      assert.equal(proxyCss.headers["content-type"], "text/css; charset=utf-8");
+      const proxySub = await daemon.request("GET", "/proxy/ui/ui/state.js");
+      assert.equal(proxySub.status, 200);
+      assert.equal(proxySub.body, "export const v = 1;\n");
+      assert.equal((await daemon.request("GET", "/ui/nested/ui/state.js")).status, 400);
+      assert.equal((await daemon.request("GET", "/ui/ui.css")).status, 400);
+
+      const preflight = await daemon.request("OPTIONS", "/api/events", { Origin: "vscode-webview://pane-m1a" });
+      assert.equal(preflight.status, 204);
+      const allowHdrs = String(preflight.headers["access-control-allow-headers"] || "");
+      assert.ok(allowHdrs.includes("If-None-Match"));
+      assert.ok(allowHdrs.includes("Last-Event-ID"));
+      assert.ok(allowHdrs.includes("Cache-Control"));
+
+      // Traversal, nested paths, non-.js, and symlink escapes under /ui/* must be rejected
+      for (const badPath of [
+        "/ui/..%2fdaemon.cjs",
+        "/ui/%2e%2e/daemon.cjs",
+        "/ui/nested/state.js",
+        "/ui/secret.txt",
+        "/ui/style.css",
+        "/ui/.hidden.js",
+        "/ui/foo..js"
+      ]) {
+        const bad = await daemon.request("GET", badPath);
+        assert.ok(bad.status === 400 || bad.status === 404, `Expected 400/404 for ${badPath}, got ${bad.status}`);
+      }
+      const rawDotDot = await daemon.request("GET", "/ui/../daemon.cjs");
+      assert.ok(rawDotDot.status === 400 || rawDotDot.status === 404);
+
+      const outsideSecret = path.join(env.tmpRoot, "outside-secret.js");
+      fs.writeFileSync(outsideSecret, "secret();\n", "utf8");
+      fs.symlinkSync(outsideSecret, path.join(uiAssetsDir, "ui", "symlink-escape.js"));
+      const symRes = await daemon.request("GET", "/ui/symlink-escape.js");
+      assert.equal(symRes.status, 404, "Symlink escaping UI assets root must be rejected");
+
+      // 4. Template __CSP_NONCE__ replacement in ui.html
+      fs.writeFileSync(
+        path.join(uiAssetsDir, "ui.html"),
+        '<!doctype html><html><head><style nonce="__CSP_NONCE__">body{margin:0}</style></head><body><script nonce="__CSP_NONCE__">window.__ok=1;</script><script>window.__untouched=1;</script></body></html>',
+        "utf8"
+      );
+      const htmlRes = await daemon.request("GET", "/ui.html");
+      assert.equal(htmlRes.status, 200);
+      const cspHtml = htmlRes.headers["content-security-policy"] || "";
+      const htmlNonce = cspHtml.match(/script-src 'self' 'nonce-([A-Za-z0-9+/=]+)'/)?.[1];
+      assert.ok(htmlNonce);
+      assert.ok(cspHtml.includes("require-trusted-types-for 'script'"));
+      assert.ok(cspHtml.includes("base-uri 'none'"));
+      assert.ok(cspHtml.includes("style-src 'self' 'unsafe-inline'"));
+      assert.ok(cspHtml.includes("style-src-attr 'unsafe-inline'"));
+      assert.equal(htmlRes.body.includes("__CSP_NONCE__"), false, "All __CSP_NONCE__ placeholders must be replaced");
+      assert.ok(htmlRes.body.includes(`<style nonce="${htmlNonce}">`));
+      assert.ok(htmlRes.body.includes(`<script nonce="${htmlNonce}">window.__ok=1;</script>`));
+      assert.ok(htmlRes.body.includes("<script>window.__untouched=1;</script>"), "Regex fallback must not run when __CSP_NONCE__ template mode is active");
+
+      // 4b. getUiAssetMtimeMs tracks max mtime across ui.html, ui.css, ui.js, and ui/*.js
+      const oldTime = new Date(Date.now() - 20000);
+      const newerSubTime = new Date(Date.now() - 4000);
+      fs.utimesSync(path.join(uiAssetsDir, "ui.html"), oldTime, oldTime);
+      fs.utimesSync(path.join(uiAssetsDir, "ui.css"), oldTime, oldTime);
+      fs.utimesSync(path.join(uiAssetsDir, "ui.js"), oldTime, oldTime);
+      fs.utimesSync(path.join(uiAssetsDir, "ui", "state.js"), newerSubTime, newerSubTime);
+      const expectedMaxMtime = Math.floor(fs.statSync(path.join(uiAssetsDir, "ui", "state.js")).mtimeMs);
+      const stateWithMtime = await daemon.request("GET", "/api/state", auth);
+      assert.equal(stateWithMtime.status, 200);
+      assert.equal(stateWithMtime.json.uiAssetMtimeMs, expectedMaxMtime);
+
+      // 5. Binary/streaming POST /api/library/upload + backward-compatible JSON upload + early 413 abort
+      const wsBin = env.makeWorkspace("bin-upload-ws");
+      db.createProject({ name: "Bin Proj", workspacePath: wsBin, coordinatorConversationId: "coord-bin" });
+
+      const rawBinary = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x42, 0x7f]);
+      const upBin = await daemon.request(
+        "POST",
+        "/api/library/upload",
+        {
+          ...auth,
+          "Content-Type": "application/octet-stream",
+          "X-Workspace-Path": encodeURIComponent(wsBin),
+          "X-Relative-Path": encodeURIComponent("assets/café sample.bin"),
+          "X-Mime-Type": "application/x-custom-bin",
+          "X-Source-Type": "binary_drop",
+          "X-Allow-Large-Local": "true"
+        },
+        rawBinary
+      );
+      assert.equal(upBin.status, 200, `Binary upload failed: ${upBin.body}`);
+      assert.equal(upBin.json.item.rel_path, "library/inputs/assets/café sample.bin");
+      assert.equal(upBin.json.item.mime_type, "application/x-custom-bin");
+      assert.equal(upBin.json.item.source_type, "binary_drop");
+      assert.equal(upBin.json.item.byte_size, rawBinary.length);
+      const writtenBin = fs.readFileSync(path.join(wsBin, ".agy-project", upBin.json.item.rel_path));
+      assert.equal(Buffer.compare(writtenBin, rawBinary), 0, "Binary upload bytes must match verbatim without base64 round-trip");
+
+      // Traversal in X-Relative-Path must fail with 400
+      const upBadTrav = await daemon.request(
+        "POST",
+        "/api/library/upload",
+        {
+          ...auth,
+          "Content-Type": "application/octet-stream",
+          "X-Workspace-Path": encodeURIComponent(wsBin),
+          "X-Relative-Path": encodeURIComponent("../escape.bin")
+        },
+        Buffer.from("bad")
+      );
+      assert.equal(upBadTrav.status, 400);
+
+      // Early 400 before body read (malformed URI header or uninitialized workspace) closes connection cleanly
+      const badMetaClose = await new Promise((resolve) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: daemon.port,
+            path: "/api/library/upload",
+            method: "POST",
+            headers: {
+              ...auth,
+              "Content-Type": "application/octet-stream",
+              "Transfer-Encoding": "chunked",
+              "X-Workspace-Path": encodeURIComponent(wsBin),
+              "X-Filename": "%E0%A4%A"
+            }
+          },
+          (res) => {
+            let body = "";
+            res.on("data", (c) => { body += c; });
+            res.on("end", () => resolve({ status: res.statusCode, connection: res.headers.connection, body }));
+          }
+        );
+        req.on("error", () => {});
+        req.write(Buffer.from("unread-binary-chunk"));
+      });
+      assert.equal(badMetaClose.status, 400);
+      assert.equal(badMetaClose.connection, "close");
+
+      // JSON upload backward compatibility (base64Content & textContent)
+      const upJson = await daemon.request("POST", "/api/library/upload", auth, {
+        workspacePath: wsBin,
+        filename: "compat.txt",
+        textContent: "json upload still works"
+      });
+      assert.equal(upJson.status, 200);
+      assert.equal(
+        fs.readFileSync(path.join(wsBin, ".agy-project", upJson.json.item.rel_path), "utf8"),
+        "json upload still works"
+      );
+
+      // Early 413 abort via oversized Content-Length header
+      const r413Header = await new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: daemon.port,
+            path: "/api/library/upload",
+            method: "POST",
+            headers: {
+              ...auth,
+              "Content-Type": "application/octet-stream",
+              "Content-Length": String(46 * 1024 * 1024),
+              "X-Workspace-Path": encodeURIComponent(wsBin),
+              "X-Filename": "too-big.bin"
+            }
+          },
+          (res) => {
+            let body = "";
+            res.on("data", (c) => { body += c; });
+            res.on("end", () => resolve({ status: res.statusCode, body }));
+          }
+        );
+        req.on("error", () => {});
+        req.write(Buffer.alloc(1024));
+      });
+      assert.equal(r413Header.status, 413, `Expected 413 for oversized Content-Length, got ${r413Header.status}: ${r413Header.body}`);
+
+      // Early 413 abort via chunked streaming exceeding 45 MB
+      const r413Stream = await new Promise((resolve, reject) => {
+        let resolved = false;
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: daemon.port,
+            path: "/api/library/upload",
+            method: "POST",
+            headers: {
+              ...auth,
+              "Content-Type": "application/octet-stream",
+              "Transfer-Encoding": "chunked",
+              "X-Workspace-Path": encodeURIComponent(wsBin),
+              "X-Filename": "stream-too-big.bin"
+            }
+          },
+          (res) => {
+            let body = "";
+            res.on("data", (c) => { body += c; });
+            res.on("end", () => {
+              if (!resolved) {
+                resolved = true;
+                resolve({ status: res.statusCode, body });
+              }
+            });
+          }
+        );
+        req.on("error", () => {});
+        const oneMb = Buffer.alloc(1024 * 1024, 0x61);
+        let sent = 0;
+        function pushNext() {
+          while (!resolved && sent < 47) {
+            sent++;
+            const ok = req.write(oneMb);
+            if (!ok) {
+              req.once("drain", pushNext);
+              return;
+            }
+          }
+          if (!resolved) req.end();
+        }
+        pushNext();
+      });
+      assert.equal(r413Stream.status, 413, `Expected 413 for oversized chunked stream, got ${r413Stream.status}: ${r413Stream.body}`);
+    } finally {
+      await daemon.stop();
+    }
   });
 });

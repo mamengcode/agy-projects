@@ -20,6 +20,8 @@ const AUTH_TOKEN =
   process.env.ANTIGRAVITY_SIDECAR_WEB_TOKEN?.trim() ||
   crypto.randomBytes(24).toString("hex");
 
+const MAX_UPLOAD_FILE_BYTES = db.MAX_LARGE_UPLOAD_BYTES || 45 * 1024 * 1024;
+
 const NO_CACHE_HEADERS = {
   "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
   Pragma: "no-cache",
@@ -28,7 +30,8 @@ const NO_CACHE_HEADERS = {
 
 const BASE_SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
-  "Referrer-Policy": "no-referrer"
+  "Referrer-Policy": "no-referrer",
+  "Permissions-Policy": "camera=(), geolocation=(), microphone=()"
 };
 
 function buildHtmlSecurityHeaders(nonce) {
@@ -42,8 +45,9 @@ function buildHtmlSecurityHeaders(nonce) {
     "font-src 'self' data:",
     "connect-src 'self'",
     "object-src 'none'",
-    "base-uri 'self'",
-    "form-action 'self'"
+    "base-uri 'none'",
+    "form-action 'self'",
+    "require-trusted-types-for 'script'"
   ].join("; ");
   return {
     ...BASE_SECURITY_HEADERS,
@@ -73,15 +77,44 @@ function bumpStateVersion() {
 let lastStableUiMtimeMs = 0;
 
 function getUiAssetMtimeMs() {
-  const p = resolveUiHtmlPath();
-  if (!p) return lastStableUiMtimeMs;
+  const htmlPath = resolveUiHtmlPath();
+  if (!htmlPath) return lastStableUiMtimeMs;
   try {
-    const mtime = Math.floor(fs.statSync(p).mtimeMs);
-    if (Date.now() - mtime < 1500) {
+    const assetDir = path.dirname(htmlPath);
+    const realAssetDir = fs.realpathSync(assetDir);
+    let maxMtime = Math.floor(fs.statSync(htmlPath).mtimeMs);
+    for (const rel of ["ui.css", "ui.js"]) {
+      const candidate = path.join(assetDir, rel);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          const realCandidate = fs.realpathSync(candidate);
+          if (!db.isPathInsideDir(realCandidate, realAssetDir, { allowEqual: false })) continue;
+          const m = Math.floor(fs.statSync(realCandidate).mtimeMs);
+          if (m > maxMtime) maxMtime = m;
+        }
+      } catch {}
+    }
+    const uiSubDir = path.join(assetDir, "ui");
+    try {
+      if (fs.existsSync(uiSubDir) && fs.statSync(uiSubDir).isDirectory()) {
+        for (const entry of fs.readdirSync(uiSubDir, { withFileTypes: true })) {
+          if (!entry.name.endsWith(".js")) continue;
+          const full = path.join(uiSubDir, entry.name);
+          try {
+            if (!fs.statSync(full).isFile()) continue;
+            const realFull = fs.realpathSync(full);
+            if (!db.isPathInsideDir(realFull, realAssetDir, { allowEqual: false })) continue;
+            const m = Math.floor(fs.statSync(realFull).mtimeMs);
+            if (m > maxMtime) maxMtime = m;
+          } catch {}
+        }
+      }
+    } catch {}
+    if (Date.now() - maxMtime < 1500) {
       return lastStableUiMtimeMs;
     }
-    lastStableUiMtimeMs = mtime;
-    return mtime;
+    lastStableUiMtimeMs = maxMtime;
+    return maxMtime;
   } catch {
     return lastStableUiMtimeMs;
   }
@@ -164,18 +197,40 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function resolveUiHtmlPath() {
-  const candidates = [
-    path.join(__dirname, "ui.html"),
-    path.join(process.cwd(), "ui.html"),
-    path.join(db.getPluginRootDir(), "sidecars", "project_hub", "ui.html")
-  ];
-  for (const p of candidates) {
+function resolveUiAssetPath(relAsset) {
+  const overrideDir = process.env.AGY_UI_ASSETS_DIR?.trim();
+  const roots = overrideDir
+    ? [path.resolve(overrideDir)]
+    : [
+        __dirname,
+        process.cwd(),
+        path.join(db.getPluginRootDir(), "sidecars", "project_hub")
+      ];
+  for (const root of roots) {
     try {
-      if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+      const candidate = path.resolve(root, relAsset);
+      if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) continue;
+      const realRoot = fs.realpathSync(root);
+      const realCandidate = fs.realpathSync(candidate);
+      if (!db.isPathInsideDir(realCandidate, realRoot, { allowEqual: false })) continue;
+      return realCandidate;
     } catch {}
   }
   return null;
+}
+
+function resolveUiHtmlPath() {
+  return resolveUiAssetPath("ui.html");
+}
+
+function etagMatches(ifNoneMatchHeader, etag) {
+  if (!ifNoneMatchHeader || typeof ifNoneMatchHeader !== "string") return false;
+  const raw = ifNoneMatchHeader.trim();
+  if (!raw) return false;
+  if (raw === "*") return true;
+  const normalizeTag = (tag) => tag.trim().replace(/^W\//, "");
+  const target = normalizeTag(etag);
+  return raw.split(",").some((part) => normalizeTag(part) === target);
 }
 
 function loadPreloadJs() {
@@ -494,44 +549,141 @@ function injectSidecarBootstrap(rawHtml, token, conversationId, nonce) {
 
   let html = rawHtml;
   if (safeNonce) {
-    html = html.replace(/<style\b([^>]*)>/gi, (match, attrs) =>
-      /\bnonce=/i.test(attrs) ? match : `<style${attrs}${nonceAttr}>`
-    );
-    html = html.replace(/<script\b([^>]*)>/gi, (match, attrs) => {
-      if (/\bsrc=/i.test(attrs) || /\bnonce=/i.test(attrs)) return match;
-      return `<script${attrs}${nonceAttr}>`;
-    });
+    if (html.includes("__CSP_NONCE__")) {
+      html = html.replaceAll("__CSP_NONCE__", safeNonce);
+    } else {
+      html = html.replace(/<style\b([^>]*)>/gi, (match, attrs) =>
+        /\bnonce=/i.test(attrs) ? match : `<style${attrs}${nonceAttr}>`
+      );
+      html = html.replace(/<script\b([^>]*)>/gi, (match, attrs) => {
+        if (/\bsrc=/i.test(attrs) || /\bnonce=/i.test(attrs)) return match;
+        return `<script${attrs}${nonceAttr}>`;
+      });
+    }
   }
 
   const bootstrap = `<script${nonceAttr}>(function(){window.__SIDECAR_TOKEN__=${safeInlineJson(safeToken)};window.__SIDECAR_CONVERSATION_ID__=${safeInlineJson(safeConv)};try{var u=new URL(window.location.href);if(u.searchParams.has("token")){u.searchParams.delete("token");window.history.replaceState(null,"",u.toString());}}catch(e){}})();</script>`;
   if (html.includes("<head>")) {
-    return html.replace("<head>", `<head>\n  ${bootstrap}`);
+    return html.replace("<head>", () => `<head>\n  ${bootstrap}`);
   }
   return `${bootstrap}\n${html}`;
+}
+
+function decodeHeaderText(raw) {
+  if (raw === undefined || raw === null) return "";
+  const s = String(raw).trim();
+  if (!s) return "";
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    const err = new Error("Invalid URI-encoded metadata header.");
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+function readBinaryRequestBody(req, maxBytes = MAX_UPLOAD_FILE_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        cleanup();
+        req.pause();
+        const err = new Error(
+          `Request payload exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))} MB).`
+        );
+        err.statusCode = 413;
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, total));
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      reject(err);
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+  });
 }
 
 function readRequestBody(req, maxBytes = 48 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
-    req.on("data", (chunk) => {
+    let settled = false;
+
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        req.destroy();
-        reject(new Error("Request payload exceeds maximum allowed size."));
+        settled = true;
+        chunks.length = 0;
+        cleanup();
+        req.pause();
+        const err = new Error("Request payload exceeds maximum allowed size.");
+        err.statusCode = 413;
+        reject(err);
         return;
       }
       chunks.push(chunk);
-    });
-    req.on("end", () => {
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       try {
-        const str = Buffer.concat(chunks).toString("utf8").trim();
+        const str = Buffer.concat(chunks, total).toString("utf8").trim();
         resolve(str ? JSON.parse(str) : {});
       } catch (err) {
         reject(new Error(`Invalid JSON body: ${err.message}`));
       }
-    });
-    req.on("error", reject);
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      reject(err);
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
   });
 }
 
@@ -614,6 +766,13 @@ function isSameHostOrigin(origin, hostHeader) {
 function isAllowedCorsOrigin(origin, hostHeader) {
   if (!origin) return false;
   return ALLOWED_SIDECAR_ORIGIN_RE.test(origin) || isSameHostOrigin(origin, hostHeader);
+}
+
+function resolveCorpHeader(origin, hostHeader) {
+  if (origin && ALLOWED_SIDECAR_ORIGIN_RE.test(origin) && isAllowedCorsOrigin(origin, hostHeader)) {
+    return "cross-origin";
+  }
+  return "same-origin";
 }
 
 function collectDiagnostics(workspacePath) {
@@ -1211,6 +1370,9 @@ setInterval(runStaleIdleSweep, 60 * 60 * 1000).unref();
 
 // ---------- HTTP Server & API Router ----------
 
+const RAW_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)|%2e|%2f|%5c|\\|\0/i;
+const SAFE_UI_SUBMODULE_RE = /^\/ui\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$/;
+
 function normalizeRoute(rawPathname) {
   const p = rawPathname || "/";
   if (p === "/" || p === "/index.html" || p.endsWith("/ui.html")) return "/ui.html";
@@ -1219,33 +1381,81 @@ function normalizeRoute(rawPathname) {
   if (apiIdx >= 0) return p.slice(apiIdx);
   const sidecarIdx = p.indexOf("/_sidecar/");
   if (sidecarIdx >= 0) return p.slice(sidecarIdx);
+  if (!RAW_TRAVERSAL_RE.test(p)) {
+    if (p === "/ui.css" || (p.endsWith("/ui.css") && p !== "/ui/ui.css")) return "/ui.css";
+    if (p === "/ui.js" || (p.endsWith("/ui.js") && p !== "/ui/ui.js")) return "/ui.js";
+    const uiDirIdx = p.startsWith("/ui/") ? 0 : p.lastIndexOf("/ui/");
+    if (uiDirIdx >= 0) return p.slice(uiDirIdx);
+  }
   return p;
+}
+
+function serveStaticUiAsset(req, res, relAsset, contentType, corpHeader) {
+  const assetPath = resolveUiAssetPath(relAsset);
+  if (!assetPath) {
+    return sendJson(res, 404, { error: "Asset not found" });
+  }
+  const buf = fs.readFileSync(assetPath);
+  const etag = `W/"${buf.length.toString(16)}-${crypto.createHash("sha256").update(buf).digest("hex").slice(0, 16)}"`;
+  if (etagMatches(req.headers["if-none-match"], etag)) {
+    res.writeHead(304, {
+      ETag: etag,
+      "Cache-Control": "no-cache",
+      ...BASE_SECURITY_HEADERS,
+      "Cross-Origin-Resource-Policy": corpHeader
+    });
+    res.end();
+    return;
+  }
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Content-Length": buf.length,
+    ETag: etag,
+    "Cache-Control": "no-cache",
+    ...BASE_SECURITY_HEADERS,
+    "Cross-Origin-Resource-Policy": corpHeader
+  });
+  res.end(buf);
 }
 
 const server = http.createServer(async (req, res) => {
   try {
     const hostHeader = String(req.headers.host || "").trim();
     if (!VALID_HOST_HEADER_RE.test(hostHeader)) {
+      res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
       return sendJson(res, 403, { error: "Forbidden: Invalid Host Header" });
     }
 
+    const rawReqPath = String(req.url || "/").split("?")[0];
     const parsedUrl = new URL(req.url || "/", `http://${HOST}`);
     const pathname = normalizeRoute(parsedUrl.pathname);
     const origin = String(req.headers.origin || "").trim();
+    const corpHeader = resolveCorpHeader(origin, hostHeader);
     res.setHeader("Vary", "Origin");
+    if (pathname !== "/ui.html") {
+      res.setHeader("Cross-Origin-Resource-Policy", corpHeader);
+    }
     if (origin) {
       if (!isAllowedCorsOrigin(origin, hostHeader)) {
+        res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
         return sendJson(res, 403, { error: "Forbidden: Origin not allowed" });
       }
       res.setHeader("Access-Control-Allow-Origin", origin);
       if (pathname !== "/ui.html" || (req.method || "").toUpperCase() === "OPTIONS") {
         res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-        res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Sidecar-Token");
+        res.setHeader(
+          "Access-Control-Allow-Headers",
+          "Content-Type, X-Sidecar-Token, If-None-Match, Last-Event-ID, Cache-Control, X-Workspace-Path, X-Project-Id, X-Filename, X-Relative-Path, X-Mime-Type, X-Source-Type, X-Category, X-Title, X-Allow-Large-Local"
+        );
       }
     }
 
     if ((req.method || "").toUpperCase() === "OPTIONS") {
-      res.writeHead(204, { ...BASE_SECURITY_HEADERS, ...NO_CACHE_HEADERS });
+      res.writeHead(204, {
+        ...BASE_SECURITY_HEADERS,
+        ...NO_CACHE_HEADERS,
+        "Cross-Origin-Resource-Policy": corpHeader
+      });
       res.end();
       return;
     }
@@ -1254,10 +1464,34 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {
         "Content-Type": "application/javascript; charset=utf-8",
         ...BASE_SECURITY_HEADERS,
-        ...NO_CACHE_HEADERS
+        ...NO_CACHE_HEADERS,
+        "Cross-Origin-Resource-Policy": corpHeader
       });
       res.end(loadPreloadJs());
       return;
+    }
+
+    if (
+      req.method === "GET" &&
+      (pathname === "/ui.css" ||
+        pathname === "/ui.js" ||
+        pathname.startsWith("/ui/") ||
+        (rawReqPath.startsWith("/ui/") && RAW_TRAVERSAL_RE.test(rawReqPath)))
+    ) {
+      if (RAW_TRAVERSAL_RE.test(rawReqPath) || RAW_TRAVERSAL_RE.test(parsedUrl.pathname)) {
+        return sendJson(res, 400, { error: "Invalid static asset path" });
+      }
+      if (pathname === "/ui.css") {
+        return serveStaticUiAsset(req, res, "ui.css", "text/css; charset=utf-8", corpHeader);
+      }
+      if (pathname === "/ui.js") {
+        return serveStaticUiAsset(req, res, "ui.js", "text/javascript; charset=utf-8", corpHeader);
+      }
+      const m = SAFE_UI_SUBMODULE_RE.exec(pathname);
+      if (!m || m[1].includes("..") || !m[1].endsWith(".js")) {
+        return sendJson(res, 400, { error: "Invalid static asset path" });
+      }
+      return serveStaticUiAsset(req, res, path.join("ui", m[1]), "text/javascript; charset=utf-8", corpHeader);
     }
 
     if (req.method === "GET" && pathname === "/ui.html") {
@@ -1271,7 +1505,7 @@ const server = http.createServer(async (req, res) => {
       if (!uiPath) {
         res.writeHead(503, htmlHeaders);
         res.end(
-          "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"1\"></head><body><p style=\"font-family:system-ui;padding:16px\">Loading Project Hub UI...</p></body></html>"
+          `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="1"><style nonce="${cspNonce}">body{font-family:system-ui,sans-serif;padding:16px}</style></head><body><p>Loading Project Hub UI...</p></body></html>`
         );
         return;
       }
@@ -1514,6 +1748,56 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method !== "POST") {
       return sendJson(res, 404, { error: "Not found" });
+    }
+
+    if (pathname === "/api/library/upload") {
+      const rawContentType = String(req.headers["content-type"] || "").trim();
+      const mediaType = rawContentType.split(";")[0].trim().toLowerCase();
+      const isJsonUpload = !mediaType || mediaType === "application/json" || mediaType.endsWith("+json");
+      if (!isJsonUpload) {
+        const contentLengthHeader = req.headers["content-length"];
+        if (contentLengthHeader !== undefined) {
+          const declaredLen = Number(contentLengthHeader);
+          if (Number.isFinite(declaredLen) && declaredLen > MAX_UPLOAD_FILE_BYTES) {
+            const err = new Error(
+              `Request payload exceeds maximum allowed size (${Math.round(MAX_UPLOAD_FILE_BYTES / (1024 * 1024))} MB).`
+            );
+            err.statusCode = 413;
+            throw err;
+          }
+        }
+        const wsPath = decodeHeaderText(req.headers["x-workspace-path"]) || parsedUrl.searchParams.get("workspacePath") || undefined;
+        const projectId = decodeHeaderText(req.headers["x-project-id"]) || parsedUrl.searchParams.get("projectId") || undefined;
+        const filename = decodeHeaderText(req.headers["x-filename"]);
+        const relativePath = decodeHeaderText(req.headers["x-relative-path"]);
+        const headerMime = decodeHeaderText(req.headers["x-mime-type"]);
+        const mimeType = headerMime || (mediaType !== "application/octet-stream" ? mediaType : "");
+        const sourceType = decodeHeaderText(req.headers["x-source-type"]) || "upload";
+        const category = decodeHeaderText(req.headers["x-category"]) || "input";
+        const title = decodeHeaderText(req.headers["x-title"]) || undefined;
+        const allowLargeRaw = String(req.headers["x-allow-large-local"] || "").trim().toLowerCase();
+        const allowLargeLocal = allowLargeRaw === "1" || allowLargeRaw === "true" || allowLargeRaw === "yes";
+
+        const ws = db.resolveActiveWorkspace(wsPath, projectId);
+        if (!ws || !db.hasProjectInitialized(ws)) {
+          const err = new Error("No initialized AGY Project found.");
+          err.statusCode = 400;
+          throw err;
+        }
+        const buf = await readBinaryRequestBody(req, MAX_UPLOAD_FILE_BYTES);
+        const out = db.ingestLibraryItem(ws, {
+          content: buf,
+          filename: filename || relativePath || "uploaded-doc.md",
+          relativePath: relativePath || undefined,
+          mimeType: mimeType || undefined,
+          category,
+          sourceType,
+          title,
+          allowLargeLocal
+        });
+        broadcastSnapshot(ws);
+        return sendJson(res, 200, out);
+      }
     }
 
     const body = await readRequestBody(req, pathname === "/api/library/upload" ? 64 * 1024 * 1024 : 48 * 1024 * 1024);
@@ -2196,10 +2480,12 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === "/api/library/upload") {
       let buf;
-      if (body.base64Content) {
-        buf = Buffer.from(String(body.base64Content), "base64");
-      } else if (body.textContent !== undefined) {
-        buf = Buffer.from(String(body.textContent), "utf8");
+      const b64 = body.base64Content || body.contentBase64;
+      const txt = body.textContent !== undefined ? body.textContent : body.contentText;
+      if (b64) {
+        buf = Buffer.from(String(b64), "base64");
+      } else if (txt !== undefined) {
+        buf = Buffer.from(String(txt), "utf8");
       } else if (body.sourcePath) {
         const absSrc = path.resolve(String(body.sourcePath));
         if (db.isBlockedSensitiveSourcePath(absSrc, ws)) {
@@ -2211,6 +2497,7 @@ const server = http.createServer(async (req, res) => {
           sourcePath: absSrc,
           filename: body.filename || undefined,
           relativePath: body.relativePath || undefined,
+          mimeType: body.mimeType || undefined,
           category: body.category || "input",
           sourceType: body.sourceType || "local_file",
           title: body.title,
@@ -2226,6 +2513,7 @@ const server = http.createServer(async (req, res) => {
         content: buf,
         filename: body.filename || body.relativePath || "uploaded-doc.md",
         relativePath: body.relativePath || undefined,
+        mimeType: body.mimeType || undefined,
         category: body.category || "input",
         sourceType: body.sourceType || "upload",
         title: body.title,
@@ -2523,7 +2811,18 @@ const server = http.createServer(async (req, res) => {
 
     return sendJson(res, 404, { error: `Unknown endpoint: ${pathname}` });
   } catch (err) {
-    return sendJson(res, err.statusCode || 400, { error: err.message || String(err) });
+    const statusCode = (err && err.statusCode) || 400;
+    if (statusCode === 413 || !req.complete) {
+      res.setHeader("Connection", "close");
+      sendJson(res, statusCode, {
+        error: err.message || (statusCode === 413 ? "Payload too large" : String(err))
+      });
+      res.once("finish", () => {
+        try { req.socket?.end(); } catch {}
+      });
+      return;
+    }
+    return sendJson(res, statusCode, { error: err.message || String(err) });
   }
 });
 
