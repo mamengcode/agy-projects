@@ -517,19 +517,161 @@
       border-color: var(--ph-accent);
     }
 
-    .toast {
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .dialog-alert {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--ph-err);
+      background: color-mix(in srgb, var(--ph-err) 12%, var(--ph-surface));
+      color: var(--ph-text);
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    .dialog-alert[hidden] { display: none; }
+    .dialog-alert[data-tone="ok"] {
+      border-color: var(--ph-ok);
+      background: color-mix(in srgb, var(--ph-ok) 12%, var(--ph-surface));
+    }
+    .dialog-alert[data-tone="info"] {
+      border-color: var(--ph-warn);
+      background: color-mix(in srgb, var(--ph-warn) 12%, var(--ph-surface));
+    }
+    .dialog-alert-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      font-weight: 700;
+      font-size: 11px;
+      line-height: 1;
+      border: 1px solid currentColor;
+      color: var(--ph-err);
+      margin-top: 1px;
+    }
+    .dialog-alert[data-tone="ok"] .dialog-alert-icon { color: var(--ph-ok); }
+    .dialog-alert[data-tone="info"] .dialog-alert-icon { color: var(--ph-warn); }
+    .dialog-alert-text {
+      flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .conflict-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 7px 10px;
+      margin-bottom: 8px;
+      border-radius: 6px;
+      border: 1px solid var(--ph-warn);
+      background: color-mix(in srgb, var(--ph-warn) 12%, var(--ph-surface));
+      font-size: 12px;
+    }
+    .conflict-banner[hidden] { display: none; }
+
+    .toast-region {
       position: fixed;
       inset: auto 12px 12px auto;
+      display: flex;
+      flex-direction: column-reverse;
+      gap: 8px;
+      z-index: 95;
+      pointer-events: none;
+      max-width: min(360px, calc(100vw - 24px));
+    }
+    .toast-item {
+      pointer-events: auto;
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
       background: var(--ph-surface);
       color: var(--ph-text);
       border: 1px solid var(--ph-accent);
+      border-inline-start-width: 4px;
       border-radius: 8px;
-      padding: 8px 12px;
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
-      z-index: 90;
-      max-width: 340px;
+      padding: 8px 10px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+      max-width: min(360px, calc(100vw - 24px));
+      font-size: 12.5px;
+      line-height: 1.4;
     }
-    .toast[hidden] { display: none; }
+    .toast-item[popover] {
+      margin: 0;
+      inset: auto 12px 12px auto;
+      width: auto;
+      height: auto;
+      overflow: visible;
+    }
+    .toast-item[popover]:not(:popover-open) {
+      display: none;
+    }
+    .toast-item[data-tone="error"] {
+      border-color: var(--ph-err);
+    }
+    .toast-item[data-tone="ok"] {
+      border-color: var(--ph-ok);
+    }
+    .toast-item[data-tone="info"] {
+      border-color: var(--ph-accent);
+    }
+    .toast-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      font-weight: 700;
+      font-size: 11px;
+      line-height: 1;
+      border: 1px solid currentColor;
+      color: var(--ph-ok);
+      margin-top: 1px;
+    }
+    .toast-item[data-tone="error"] .toast-icon { color: var(--ph-err); }
+    .toast-item[data-tone="info"] .toast-icon { color: var(--ph-accent); }
+    .toast-msg {
+      flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .toast-close {
+      flex-shrink: 0;
+      padding: 1px 6px;
+      min-height: 22px;
+      min-width: 22px;
+      font-size: 14px;
+      line-height: 1;
+      background: transparent;
+      border-color: transparent;
+      color: var(--ph-muted);
+    }
+    .toast-close:hover:not(:disabled) {
+      color: var(--ph-text);
+      border-color: var(--ph-border);
+      background: var(--ph-surface-2);
+      filter: none;
+    }
 
     /* Native modal <dialog> rules */
     dialog {
@@ -837,6 +979,7 @@
               <h2 class="card-title"><label for="mem-instructions-editor">Standing Project Instructions (&le;16,000 chars)</label></h2>
               <span id="mem-inst-counter" class="badge">0 / 16,000</span>
             </div>
+            <div id="banner-mem-inst-conflict" class="conflict-banner" role="status" hidden></div>
             <textarea id="mem-instructions-editor" name="memInstructions" rows="4" placeholder="Always run unit tests before opening a PR..."></textarea>
             <div id="mem-inst-lint-hint" class="muted" style="margin-top:4px;font-size:11.5px"></div>
             <div class="row-between" style="margin-top:8px">
@@ -850,6 +993,7 @@
               <h2 class="card-title"><label for="mem-index-editor">MEMORY.md Anchor Index (&le;200 lines / &le;16,000 chars)</label></h2>
               <span id="mem-meter" class="badge">0 / 200 lines</span>
             </div>
+            <div id="banner-mem-index-conflict" class="conflict-banner" role="status" hidden></div>
             <textarea id="mem-index-editor" name="memoryIndex" rows="9"></textarea>
             <div class="row-between" style="margin-top:8px">
               <span class="muted">Injected into Coordinator &amp; Worker Threads on startup and refreshed when SHA-256 changes.</span>
@@ -873,6 +1017,7 @@
               <h3 class="card-title"><label for="acct-mem-editor">Cross-Project <code>ACCOUNT_MEMORY.md</code></label></h3>
               <span id="acct-mem-isolation-badge" class="badge">Isolated (Off)</span>
             </div>
+            <div id="banner-acct-mem-conflict" class="conflict-banner" role="status" hidden></div>
             <textarea id="acct-mem-editor" name="accountMemory" rows="5"></textarea>
             <div class="checkbox-row" style="margin-top:8px;margin-bottom:0">
               <input type="checkbox" id="mem-toggle-acct-mem" name="memUseAccountMemory">
@@ -905,6 +1050,7 @@
       <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden="until-found">
         <div class="panel-inner">
           <form id="form-settings" action="#" method="post" aria-labelledby="settings-general-heading" style="display:flex;flex-direction:column;gap:12px">
+            <div id="banner-settings-conflict" class="conflict-banner" role="status" hidden></div>
             <!-- 6.1 General & Models -->
             <div class="card">
               <div class="card-header">
@@ -1271,9 +1417,10 @@
   </main>
 
   <!-- MODAL: New Project -->
-  <dialog id="dlg-new-project" closedby="any" aria-labelledby="dlg-np-title">
+  <dialog id="dlg-new-project" closedby="closerequest" data-authoring-modal="1" aria-labelledby="dlg-np-title">
     <form action="#" method="post" class="dialog-body" id="form-new-project" aria-labelledby="dlg-np-title">
       <h3 id="dlg-np-title" style="margin:0">Initialize AGY Project</h3>
+      <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="np-name">Project Name <span aria-hidden="true">*</span></label>
         <input type="text" id="np-name" name="name" required autofocus placeholder="e.g. Payments Refactor">
@@ -1297,6 +1444,7 @@
   <dialog id="dlg-bind-repo" closedby="any" aria-labelledby="dlg-br-title">
     <form action="#" method="post" class="dialog-body" id="form-bind-repo" aria-labelledby="dlg-br-title">
       <h3 id="dlg-br-title" style="margin:0">Bind Git Repository</h3>
+      <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="br-path">Local Repository Path <span aria-hidden="true">*</span></label>
         <input type="text" id="br-path" name="localPath" required autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/Users/username/code/service-repo">
@@ -1317,9 +1465,10 @@
   </dialog>
 
   <!-- MODAL: Propose Thread -->
-  <dialog id="dlg-propose-thread" closedby="any" aria-labelledby="dlg-pt-title">
+  <dialog id="dlg-propose-thread" closedby="closerequest" data-authoring-modal="1" aria-labelledby="dlg-pt-title">
     <form action="#" method="post" class="dialog-body" id="form-propose-thread" aria-labelledby="dlg-pt-title">
       <h3 id="dlg-pt-title" style="margin:0">Propose Worker Thread</h3>
+      <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="pt-title">Thread Title <span aria-hidden="true">*</span></label>
         <input type="text" id="pt-title" name="title" required autofocus placeholder="Implement OAuth PKCE callback">
@@ -1387,9 +1536,10 @@
   </dialog>
 
   <!-- MODAL: Upsert Memory Topic -->
-  <dialog id="dlg-topic" closedby="any" aria-labelledby="dlg-top-title">
+  <dialog id="dlg-topic" closedby="closerequest" data-authoring-modal="1" aria-labelledby="dlg-top-title">
     <form action="#" method="post" class="dialog-body" id="form-topic" aria-labelledby="dlg-top-title">
       <h3 id="dlg-top-title" style="margin:0">Upsert Memory Topic</h3>
+      <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="top-slug">Topic Slug <span aria-hidden="true">*</span></label>
         <input type="text" id="top-slug" name="topicSlug" required autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="architecture-decisions">
@@ -1414,9 +1564,10 @@
   </dialog>
 
   <!-- MODAL: Add / Edit Routine -->
-  <dialog id="dlg-routine" closedby="any" aria-labelledby="dlg-rt-title">
+  <dialog id="dlg-routine" closedby="closerequest" data-authoring-modal="1" aria-labelledby="dlg-rt-title">
     <form action="#" method="post" class="dialog-body" id="form-routine" aria-labelledby="dlg-rt-title">
       <h3 id="dlg-rt-title" style="margin:0">Add Scheduled Cron Routine</h3>
+      <div class="dialog-alert" role="alert" hidden></div>
       <input type="hidden" id="rt-id" name="routineId">
       <div class="field">
         <label for="rt-name">Routine Name <span aria-hidden="true">*</span></label>
@@ -1465,6 +1616,7 @@
   <dialog id="dlg-snapshot" closedby="any" aria-labelledby="dlg-snap-title">
     <form action="#" method="post" class="dialog-body" id="form-snapshot" aria-labelledby="dlg-snap-title">
       <h3 id="dlg-snap-title" style="margin:0">Create Point-in-Time Chat Snapshot</h3>
+      <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="snap-conv-id">Conversation ID <span aria-hidden="true">*</span></label>
         <input type="text" id="snap-conv-id" name="conversationId" required autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
@@ -1491,9 +1643,10 @@
         <h3 id="dlg-td-title" style="margin:0">Thread Inspector</h3>
         <div style="display:flex;gap:6px">
           <button type="button" id="btn-td-open-conv" class="small" hidden>↗ Open Subagent Conversation</button>
-          <button type="button" data-close-dlg="dlg-thread-detail" class="small">Close</button>
+          <button type="button" data-close-dlg="dlg-thread-detail" class="small" autofocus>Close</button>
         </div>
       </div>
+      <div class="dialog-alert" role="alert" hidden></div>
       <div id="td-meta" class="muted mono"></div>
       <section id="td-worktree-section" hidden aria-labelledby="td-wt-heading">
         <div class="row-between" style="margin-bottom:4px">
@@ -1504,6 +1657,7 @@
           </div>
         </div>
         <div id="td-worktree-list" class="muted mono" style="font-size:11px;white-space:pre-wrap"></div>
+        <div id="td-wt-status" class="muted mono" style="font-size:11px;margin-top:4px;white-space:pre-wrap" hidden></div>
       </section>
       <pre id="td-telemetry" class="code-preview" role="region" aria-label="Thread telemetry log" tabindex="0"><code id="td-telemetry-code"></code></pre>
       <section id="td-swarm-board-section" hidden aria-labelledby="td-swarm-board-heading">
@@ -1517,7 +1671,7 @@
         <input type="hidden" id="steer-thread-id" name="threadId">
         <div class="field">
           <label for="steer-input" id="steer-form-label">Live Steering / Clarification Reply <span aria-hidden="true">*</span></label>
-          <textarea id="steer-input" name="message" rows="3" required autofocus placeholder="Send instructions, answers, or feedback to this thread..."></textarea>
+          <textarea id="steer-input" name="message" rows="3" required placeholder="Send instructions, answers, or feedback to this thread..."></textarea>
         </div>
         <div class="row-between">
           <span id="steer-form-hint" class="muted">Dispatches to the Swarm Coordinator board, Sidecar SDK, or headless worker.</span>
@@ -1531,11 +1685,12 @@
   <dialog id="dlg-switch-model" closedby="any" aria-labelledby="dlg-sm-title">
     <form action="#" method="post" class="dialog-body" id="form-switch-model" aria-labelledby="dlg-sm-title">
       <h3 id="dlg-sm-title" style="margin:0">Switch Swarm Worker Model</h3>
+      <div class="dialog-alert" role="alert" hidden></div>
       <input type="hidden" id="sm-thread-id" name="threadId">
       <div id="sm-target-label" class="muted mono"></div>
       <div class="field">
         <label for="sm-model">Target Model</label>
-        <select id="sm-model" name="model">
+        <select id="sm-model" name="model" autofocus>
           <option value="inherit">inherit (Coordinator Model)</option>
           <optgroup label="Built-in Swarm Models">
             <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
@@ -1565,14 +1720,28 @@
   </dialog>
 
   <!-- MODAL: Confirm Kill Swarm Worker -->
-  <dialog id="dlg-kill-worker" closedby="any" aria-labelledby="dlg-kw-title">
+  <dialog id="dlg-kill-worker" closedby="closerequest" aria-labelledby="dlg-kw-title">
     <form action="#" method="post" class="dialog-body" id="form-kill-worker" aria-labelledby="dlg-kw-title">
       <h3 id="dlg-kw-title" style="margin:0;color:var(--ph-err)">Kill Swarm Worker</h3>
+      <div class="dialog-alert" role="alert" hidden></div>
       <input type="hidden" id="kw-thread-id" name="threadId">
       <p id="kw-confirm-msg" style="margin:0"></p>
       <div class="row-between">
-        <button type="button" data-close-dlg="dlg-kill-worker">Cancel</button>
+        <button type="button" data-close-dlg="dlg-kill-worker" autofocus>Cancel</button>
         <button type="submit" id="btn-submit-kill-worker" class="danger">Confirm Kill Worker</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: Reusable Confirmation Dialog for Destructive Actions -->
+  <dialog id="dlg-confirm" closedby="closerequest" aria-labelledby="dlg-cf-title" aria-describedby="dlg-cf-msg">
+    <form action="#" method="post" class="dialog-body" id="form-confirm" aria-labelledby="dlg-cf-title">
+      <h3 id="dlg-cf-title" style="margin:0;color:var(--ph-err)">Confirm Action</h3>
+      <div class="dialog-alert" role="alert" hidden></div>
+      <p id="dlg-cf-msg" style="margin:0"></p>
+      <div class="row-between" style="margin-top:4px">
+        <button type="button" id="btn-confirm-cancel" data-close-dlg="dlg-confirm" autofocus>Cancel</button>
+        <button type="submit" id="btn-confirm-ok" class="danger">Confirm</button>
       </div>
     </form>
   </dialog>
@@ -1588,9 +1757,10 @@
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" id="btn-sb-refresh" class="small">Refresh</button>
           <button type="button" id="btn-sb-focus-coord" class="small">Open Coordinator Chat</button>
-          <button type="button" data-close-dlg="dlg-swarm-board" class="small">Close</button>
+          <button type="button" data-close-dlg="dlg-swarm-board" class="small" autofocus>Close</button>
         </div>
       </div>
+      <div class="dialog-alert" role="alert" hidden></div>
       <div id="sb-roster" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center" aria-label="Swarm roster and filters"></div>
       <div id="sb-messages" class="code-preview" style="max-height:55vh;overflow:auto;white-space:normal" role="region" aria-label="Swarm board message feed" tabindex="0"></div>
     </div>
@@ -1600,6 +1770,7 @@
   <dialog id="dlg-rollover" closedby="any" aria-labelledby="dlg-ro-title">
     <form action="#" method="post" class="dialog-body" id="form-rollover" aria-labelledby="dlg-ro-title">
       <h3 id="dlg-ro-title" style="margin:0">Rollover Coordinator Session</h3>
+      <div class="dialog-alert" role="alert" hidden></div>
       <p id="ro-status-text" class="muted" style="margin:0"></p>
       <div class="field">
         <label for="ro-summary">Handoff Summary</label>
@@ -1621,13 +1792,15 @@
     <div class="dialog-body">
       <div class="row-between">
         <h3 id="dlg-prev-title" style="margin:0">Asset Preview</h3>
-        <button type="button" data-close-dlg="dlg-preview" class="small">Close</button>
+        <button type="button" data-close-dlg="dlg-preview" class="small" autofocus>Close</button>
       </div>
       <pre id="dlg-prev-body" class="code-preview" role="region" aria-labelledby="dlg-prev-title" tabindex="0"><code id="dlg-prev-code"></code></pre>
     </div>
   </dialog>
 
-  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="toast-region" role="region" aria-label="Notifications" class="toast-region"></div>
+  <div id="toast-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="toast-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
   <script>
     (function () {
@@ -1696,18 +1869,50 @@
       }
 
       async function fetchWithTimeout(url, options, timeoutMs) {
+        const ms = Number(timeoutMs) > 0 ? Number(timeoutMs) : 15000;
         if (typeof AbortController !== "function") {
           return fetch(url, options);
         }
         const controller = new AbortController();
+        let didTimeout = false;
         const timer = setTimeout(() => {
+          didTimeout = true;
           try { controller.abort(); } catch {}
-        }, timeoutMs || 8000);
+        }, ms);
         try {
           return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
+        } catch (err) {
+          if (didTimeout || err?.name === "AbortError") {
+            const sec = Math.max(1, Math.round(ms / 1000));
+            const timeoutErr = new Error(`Request timed out after ${sec}s — the daemon may still be finishing.`);
+            timeoutErr.name = "TimeoutError";
+            timeoutErr.isTimeout = true;
+            throw timeoutErr;
+          }
+          throw err;
         } finally {
           clearTimeout(timer);
         }
+      }
+
+      function defaultApiTimeoutMs(pathname) {
+        const cleanPath = String(pathname || "").split("?")[0];
+        if (cleanPath === "/api/library/upload" || cleanPath === "/api/library/reindex") {
+          return 120000;
+        }
+        if (
+          cleanPath.startsWith("/api/swarm/") ||
+          cleanPath === "/api/coordinator/ensure" ||
+          cleanPath === "/api/projects/rollover" ||
+          cleanPath === "/api/worktrees/action" ||
+          cleanPath === "/api/prs/sync" ||
+          cleanPath === "/api/threads/action" ||
+          cleanPath === "/api/routines/run-now" ||
+          cleanPath === "/api/diagnostics"
+        ) {
+          return 30000;
+        }
+        return 15000;
       }
 
       let refreshTokenPromise = null;
@@ -1735,8 +1940,10 @@
         return refreshTokenPromise;
       }
 
-      async function api(pathname, body) {
+      async function api(pathname, body, opts) {
         const isPost = body !== undefined;
+        const explicitMs = opts && Number(opts.timeoutMs);
+        const timeoutMs = Number.isFinite(explicitMs) && explicitMs > 0 ? explicitMs : defaultApiTimeoutMs(pathname);
         const doFetch = () =>
           fetchWithTimeout(
             apiUrl(pathname),
@@ -1746,7 +1953,7 @@
               body: isPost ? JSON.stringify(body) : undefined,
               cache: "no-store"
             },
-            10000
+            timeoutMs
           );
 
         let res = await doFetch();
@@ -1781,35 +1988,272 @@
         return data;
       }
 
-      function showToast(msg, isError) {
-        const el = document.getElementById("toast");
-        if (!el) return;
-        el.textContent = msg;
-        el.style.borderColor = isError ? "var(--ph-err)" : "var(--ph-accent)";
-        el.hidden = false;
-        clearTimeout(showToast._t);
-        showToast._t = setTimeout(() => { el.hidden = true; }, 3800);
+      // ---------- Accessible Notifications (Inline Dialog Alerts + Stackable Top-Layer Popover Toasts) ----------
+      const pendingToastQueue = [];
+      const activeToastItems = [];
+
+      function announceA11y(message, isAssertive) {
+        const text = String(message || "").trim();
+        if (!text) return;
+        if (typeof document.ariaNotify === "function") {
+          try {
+            document.ariaNotify(text, { priority: isAssertive ? "high" : "normal" });
+            return;
+          } catch {}
+        }
+        const liveEl = document.getElementById(isAssertive ? "toast-live-assertive" : "toast-live-polite");
+        if (liveEl) {
+          liveEl.textContent = "";
+          queueMicrotask(() => {
+            liveEl.textContent = text;
+          });
+        }
+      }
+
+      function resolveDialogEl(dlgOrId) {
+        if (!dlgOrId) return null;
+        return typeof dlgOrId === "string" ? document.getElementById(dlgOrId) : dlgOrId;
+      }
+
+      function getOpenModalDialog() {
+        const openDialogs = Array.from(document.querySelectorAll("dialog[open]"));
+        for (let i = openDialogs.length - 1; i >= 0; i--) {
+          const dlg = openDialogs[i];
+          try {
+            if (dlg.matches(":modal") || dlg.open) return dlg;
+          } catch {
+            if (dlg.open) return dlg;
+          }
+        }
+        return null;
+      }
+
+      function setDialogAlert(dlgOrId, message, tone = "error") {
+        const dlg = resolveDialogEl(dlgOrId);
+        if (!dlg) return false;
+        const alertEl = dlg.querySelector(".dialog-alert");
+        if (!alertEl) return false;
+        const normalizedTone = tone === "ok" || tone === "info" ? tone : "error";
+        const iconChar = normalizedTone === "error" ? "!" : normalizedTone === "ok" ? "✓" : "i";
+        alertEl.dataset.tone = normalizedTone;
+        alertEl.setAttribute("role", normalizedTone === "error" ? "alert" : "status");
+        const iconSpan = document.createElement("span");
+        iconSpan.className = "dialog-alert-icon";
+        iconSpan.setAttribute("aria-hidden", "true");
+        iconSpan.textContent = iconChar;
+        const textSpan = document.createElement("span");
+        textSpan.className = "dialog-alert-text";
+        textSpan.textContent = String(message || "");
+        alertEl.replaceChildren(iconSpan, textSpan);
+        alertEl.hidden = false;
+        announceA11y(message, normalizedTone === "error");
+        try {
+          alertEl.scrollIntoView({ block: "nearest" });
+        } catch {}
+        return true;
+      }
+
+      function clearDialogAlert(dlgOrId) {
+        const dlg = resolveDialogEl(dlgOrId);
+        if (!dlg) return;
+        const alertEl = dlg.querySelector(".dialog-alert");
+        if (!alertEl) return;
+        alertEl.hidden = true;
+        alertEl.removeAttribute("data-tone");
+        alertEl.replaceChildren();
+      }
+
+      function layoutToastStack() {
+        let bottomOffset = 12;
+        for (let i = activeToastItems.length - 1; i >= 0; i--) {
+          const item = activeToastItems[i];
+          if (!item || !item.isConnected) continue;
+          if (item.dataset.topLayer === "1") {
+            item.style.bottom = `${bottomOffset}px`;
+            item.style.right = "12px";
+            bottomOffset += (item.offsetHeight || 42) + 8;
+          }
+        }
+      }
+
+      function dismissToastItem(item) {
+        if (!item || item._dismissed) return;
+        item._dismissed = true;
+        if (item._timer) {
+          clearTimeout(item._timer);
+          item._timer = null;
+        }
+        const idx = activeToastItems.indexOf(item);
+        if (idx >= 0) activeToastItems.splice(idx, 1);
+        if (item.dataset.topLayer === "1" && typeof item.hidePopover === "function") {
+          try { item.hidePopover(); } catch {}
+        }
+        try { item.remove(); } catch {}
+        layoutToastStack();
+      }
+
+      function renderToastItem(msg, isError, opts = {}) {
+        const region = document.getElementById("toast-region");
+        if (!region) return;
+        const tone = opts.tone || (isError ? "error" : "ok");
+        const iconChar = tone === "error" ? "!" : tone === "info" ? "i" : "✓";
+        const durationMs = Number.isFinite(Number(opts.durationMs))
+          ? Number(opts.durationMs)
+          : tone === "error"
+            ? 10000
+            : 4500;
+
+        while (activeToastItems.length >= 4) {
+          dismissToastItem(activeToastItems[0]);
+        }
+
+        const item = document.createElement("div");
+        item.className = "toast-item";
+        item.dataset.tone = tone;
+        item.setAttribute("role", tone === "error" ? "alert" : "status");
+
+        const iconSpan = document.createElement("span");
+        iconSpan.className = "toast-icon";
+        iconSpan.setAttribute("aria-hidden", "true");
+        iconSpan.textContent = iconChar;
+
+        const msgSpan = document.createElement("span");
+        msgSpan.className = "toast-msg";
+        msgSpan.textContent = String(msg || "");
+
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "toast-close";
+        closeBtn.setAttribute("aria-label", "Dismiss notification");
+        closeBtn.textContent = "×";
+        closeBtn.addEventListener("click", () => dismissToastItem(item));
+
+        item.append(iconSpan, msgSpan, closeBtn);
+        region.appendChild(item);
+
+        if (typeof item.showPopover === "function") {
+          try {
+            item.setAttribute("popover", "manual");
+            item.showPopover();
+            item.dataset.topLayer = "1";
+          } catch {
+            item.removeAttribute("popover");
+            item.dataset.topLayer = "0";
+          }
+        } else {
+          item.dataset.topLayer = "0";
+        }
+
+        activeToastItems.push(item);
+        layoutToastStack();
+        announceA11y(msg, tone === "error");
+
+        if (durationMs > 0) {
+          let remaining = durationMs;
+          let startedAt = Date.now();
+          let paused = false;
+
+          const startTimer = () => {
+            if (item._dismissed || paused) return;
+            startedAt = Date.now();
+            clearTimeout(item._timer);
+            item._timer = setTimeout(() => dismissToastItem(item), Math.max(400, remaining));
+          };
+          const pauseTimer = () => {
+            if (item._dismissed || paused) return;
+            paused = true;
+            clearTimeout(item._timer);
+            item._timer = null;
+            remaining = Math.max(800, remaining - (Date.now() - startedAt));
+          };
+          const resumeTimer = () => {
+            if (item._dismissed || !paused) return;
+            paused = false;
+            startTimer();
+          };
+
+          item.addEventListener("mouseenter", pauseTimer);
+          item.addEventListener("mouseleave", resumeTimer);
+          item.addEventListener("focusin", pauseTimer);
+          item.addEventListener("focusout", (ev) => {
+            if (!item.contains(ev.relatedTarget)) resumeTimer();
+          });
+          startTimer();
+        }
+      }
+
+      function flushPendingToasts() {
+        if (getOpenModalDialog()) return;
+        while (pendingToastQueue.length > 0) {
+          const next = pendingToastQueue.shift();
+          if (next) renderToastItem(next.msg, next.isError, next.opts);
+        }
+      }
+
+      function showToast(msg, isError, opts = {}) {
+        const text = String(msg || "").trim();
+        if (!text) return;
+        const tone = opts.tone || (isError ? "error" : "ok");
+        const openModal = getOpenModalDialog();
+        if (openModal && !opts.forceToast) {
+          if (tone === "error" && setDialogAlert(openModal, text, "error")) {
+            return;
+          }
+          if (pendingToastQueue.length >= 5) pendingToastQueue.shift();
+          pendingToastQueue.push({ msg: text, isError: Boolean(isError), opts });
+          return;
+        }
+        renderToastItem(text, Boolean(isError), opts);
       }
 
       function openDialog(id) {
         const dlg = document.getElementById(id);
         if (!dlg) return;
+        clearDialogAlert(dlg);
+        dlg.dataset.dirty = "";
+        dlg.dataset.confirmClose = "";
         try {
           if (!dlg.open) dlg.showModal();
         } catch {
           dlg.setAttribute("open", "");
+        }
+        const autoEl = dlg.querySelector("[autofocus]");
+        if (autoEl && typeof autoEl.focus === "function" && document.activeElement !== autoEl) {
+          try { autoEl.focus({ preventScroll: true }); } catch { try { autoEl.focus(); } catch {} }
         }
       }
 
       function closeDialog(id) {
         const dlg = document.getElementById(id);
         if (!dlg) return;
+        clearDialogAlert(dlg);
+        dlg.dataset.dirty = "";
+        dlg.dataset.confirmClose = "";
         try {
           if (dlg.open) dlg.close();
           else dlg.removeAttribute("open");
         } catch {
           dlg.removeAttribute("open");
         }
+        queueMicrotask(flushPendingToasts);
+      }
+
+      let pendingConfirmHandler = null;
+      function openConfirmDialog({ title, message, confirmLabel = "Confirm", isDanger = true, onConfirm }) {
+        pendingConfirmHandler = typeof onConfirm === "function" ? onConfirm : null;
+        const titleEl = document.getElementById("dlg-cf-title");
+        const msgEl = document.getElementById("dlg-cf-msg");
+        const okBtn = document.getElementById("btn-confirm-ok");
+        if (titleEl) {
+          titleEl.textContent = title || "Confirm Action";
+          titleEl.style.color = isDanger ? "var(--ph-err)" : "";
+        }
+        if (msgEl) msgEl.textContent = message || "Are you sure you want to continue?";
+        if (okBtn) {
+          okBtn.textContent = confirmLabel;
+          okBtn.className = isDanger ? "danger" : "primary";
+        }
+        openDialog("dlg-confirm");
       }
 
       // Safe untrusted HTML snippet renderer using native Sanitizer API setHTML() with attribute-free DOM tokenizer fallback
@@ -1894,8 +2338,38 @@
       const tablist = document.getElementById("main-tablist");
       const tabs = Array.from(tablist.querySelectorAll("button"));
       const panels = tabs.map((t) => document.querySelector(`[aria-labelledby="${t.id}"]`));
+      const ALL_TAB_IDS = ["tab-overview", "tab-threads", "tab-library", "tab-memory", "tab-prs", "tab-settings"];
+      const dirtyTabs = new Set(ALL_TAB_IDS);
+      const needsFocusgroupFallback = !Object.hasOwn(HTMLElement.prototype, "focusGroup");
+
+      function syncTabIndex() {
+        if (!needsFocusgroupFallback) return;
+        tabs.forEach((t) => {
+          t.setAttribute("role", "tab");
+          t.tabIndex = t.getAttribute("aria-selected") === "true" ? 0 : -1;
+        });
+      }
+
+      function getActiveTabId() {
+        const active = tabs.find((t) => t.getAttribute("aria-selected") === "true");
+        return active ? active.id : "tab-overview";
+      }
+
+      function flushTabRenderIfDirty(tabId) {
+        if (!tabId || !dirtyTabs.has(tabId)) return;
+        if (!state.initialized || !state.config) return;
+        renderTabById(tabId);
+      }
 
       function selectTab(nextTab) {
+        if (!nextTab) return;
+        const nextIdx = tabs.indexOf(nextTab);
+        if (nextIdx < 0) return;
+        const nextPanel = panels[nextIdx];
+        if (nextTab.getAttribute("aria-selected") === "true" && nextPanel && nextPanel.hidden === false) {
+          flushTabRenderIfDirty(nextTab.id);
+          return;
+        }
         for (let i = 0; i < tabs.length; i++) {
           const isSel = tabs[i] === nextTab;
           tabs[i].setAttribute("aria-selected", String(isSel));
@@ -1908,6 +2382,8 @@
             panels[i].removeAttribute("tabindex");
           }
         }
+        syncTabIndex();
+        flushTabRenderIfDirty(nextTab.id);
         try {
           nextTab.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
         } catch {
@@ -1924,31 +2400,26 @@
       }
 
       // Synchronous focusgroup fallback when native focusGroup is unavailable
-      if (!Object.hasOwn(HTMLElement.prototype, "focusGroup")) {
+      if (needsFocusgroupFallback) {
         tablist.setAttribute("role", "tablist");
-        const syncTabIndex = () => {
-          tabs.forEach((t) => {
-            t.setAttribute("role", "tab");
-            t.tabIndex = t.getAttribute("aria-selected") === "true" ? 0 : -1;
-          });
-        };
         syncTabIndex();
         tablist.addEventListener("keydown", (e) => {
           const idx = tabs.indexOf(document.activeElement);
           if (idx < 0) return;
+          const isRtl = typeof getComputedStyle === "function" && getComputedStyle(tablist).direction === "rtl";
+          const forwardKey = isRtl ? "ArrowLeft" : "ArrowRight";
+          const backwardKey = isRtl ? "ArrowRight" : "ArrowLeft";
           let nextIdx = -1;
-          if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-          else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+          if (e.key === forwardKey) nextIdx = (idx + 1) % tabs.length;
+          else if (e.key === backwardKey) nextIdx = (idx - 1 + tabs.length) % tabs.length;
           else if (e.key === "Home") nextIdx = 0;
           else if (e.key === "End") nextIdx = tabs.length - 1;
           if (nextIdx >= 0) {
             e.preventDefault();
             selectTab(tabs[nextIdx]);
-            syncTabIndex();
             tabs[nextIdx].focus();
           }
         });
-        tabs.forEach((t) => t.addEventListener("click", syncTabIndex));
       }
 
       // Scroll-driven animation edge-fade fallback via IntersectionObserver
@@ -1972,7 +2443,7 @@
         }
       }
 
-      // ---------- Modal <dialog> Setup (returnValue reset + pointerdown/pointerup light-dismiss fallback) ----------
+      // ---------- Modal <dialog> Setup (returnValue reset + dirty-edit cancel guard + light-dismiss fallback) ----------
       const outsideDialogBox = (e, dlg) => {
         const r = dlg.getBoundingClientRect();
         return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
@@ -1981,7 +2452,37 @@
       for (const dlg of document.querySelectorAll("dialog")) {
         dlg.addEventListener("close", () => {
           dlg.returnValue = "";
+          dlg.dataset.dirty = "";
+          dlg.dataset.confirmClose = "";
+          clearDialogAlert(dlg);
+          if (dlg.id === "dlg-confirm") {
+            pendingConfirmHandler = null;
+          }
+          queueMicrotask(flushPendingToasts);
         });
+        if (dlg.dataset.authoringModal === "1") {
+          const markDirty = (ev) => {
+            if (!dlg.open) return;
+            const t = ev.target;
+            if (!t || (t.tagName !== "INPUT" && t.tagName !== "TEXTAREA" && t.tagName !== "SELECT")) return;
+            dlg.dataset.dirty = "1";
+            dlg.dataset.confirmClose = "";
+          };
+          dlg.addEventListener("input", markDirty);
+          dlg.addEventListener("change", markDirty);
+          dlg.addEventListener("cancel", (e) => {
+            if (dlg.dataset.dirty === "1") {
+              if (dlg.dataset.confirmClose === "1") {
+                dlg.dataset.dirty = "";
+                dlg.dataset.confirmClose = "";
+                return;
+              }
+              e.preventDefault();
+              dlg.dataset.confirmClose = "1";
+              setDialogAlert(dlg, "You have unsaved edits. Press Escape again or click Cancel to discard.", "info");
+            }
+          });
+        }
         if (dlg.getAttribute("closedby") === "any" && !("closedBy" in HTMLDialogElement.prototype)) {
           let pressedOutside = false;
           dlg.addEventListener("pointerdown", (e) => {
@@ -1989,7 +2490,8 @@
           });
           dlg.addEventListener("pointerup", (e) => {
             if (pressedOutside && e.target === dlg && outsideDialogBox(e, dlg)) {
-              dlg.close();
+              if (typeof dlg.requestClose === "function") dlg.requestClose();
+              else dlg.close();
             }
             pressedOutside = false;
           });
@@ -2011,6 +2513,14 @@
         });
       }
 
+      function reportFormError(form, message) {
+        const dlg = form && typeof form.closest === "function" ? form.closest("dialog") : null;
+        if (dlg && setDialogAlert(dlg, message, "error")) {
+          return;
+        }
+        showToast(message, true);
+      }
+
       function validateRequiredFields(form) {
         const requiredControls = Array.from(form.querySelectorAll("[required]"));
         for (const ctrl of requiredControls) {
@@ -2020,7 +2530,7 @@
             ctrl.focus();
             const labelEl = ctrl.id ? form.querySelector(`label[for="${ctrl.id}"]`) : null;
             const labelText = labelEl ? labelEl.textContent.replace(/\*/g, "").trim() : ctrl.name || "field";
-            showToast(`Please enter required field: ${labelText}`, true);
+            reportFormError(form, `Please enter required field: ${labelText}`);
             return false;
           }
           ctrl.removeAttribute("aria-invalid");
@@ -2031,6 +2541,8 @@
       async function executeFormSubmission(form) {
         const handler = formHandlers.get(form.id);
         if (!handler || form._submitting) return;
+        const dlg = form && typeof form.closest === "function" ? form.closest("dialog") : null;
+        if (dlg) clearDialogAlert(dlg);
         if (!validateRequiredFields(form)) return;
 
         const submitBtn = form.querySelector('button[type="submit"], input[type="submit"]');
@@ -2039,7 +2551,7 @@
         try {
           await handler(form);
         } catch (err) {
-          showToast(err.message || String(err), true);
+          reportFormError(form, err?.message || String(err));
         } finally {
           form._submitting = false;
           if (submitBtn) submitBtn.disabled = false;
@@ -2057,6 +2569,17 @@
           });
         }
       }
+
+      registerFormHandler("form-confirm", async () => {
+        const fn = pendingConfirmHandler;
+        if (!fn) {
+          closeDialog("dlg-confirm");
+          return;
+        }
+        await fn();
+        pendingConfirmHandler = null;
+        closeDialog("dlg-confirm");
+      });
 
       // Delegate submit clicks & IME-safe Enter presses globally because sandboxed iframes without allow-forms drop native form submission
       document.addEventListener("click", (e) => {
@@ -2079,9 +2602,9 @@
         if (["button", "submit", "reset", "checkbox", "radio", "file"].includes(inputType)) return;
         const form = target.form || target.closest("form");
         if (!form || !formHandlers.has(form.id)) return;
-        e.preventDefault();
         // IME-safe Enter guard (blocks premature submission during CJK composition including WebKit keyCode 229)
         if (e.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
         executeFormSubmission(form);
       });
 
@@ -2210,6 +2733,183 @@
       let lastLoadedBoardKey = "";
       let swarmBoardMemberFilter = "";
       let lastLoadedProjectBoardKey = "";
+      let lastRenderedSwarmBoardMsgSig = "";
+      const worktreeInspectedStatus = new Map();
+
+      // ---------- Non-Destructive Sync State (Dirty Tracking, Focus Restoration, Stable <select>) ----------
+      const editorSync = {
+        settings: { dirty: false, baseline: null, remoteChanged: false },
+        memInstructions: { dirty: false, baseline: null, remoteChanged: false },
+        memIndex: { dirty: false, baseline: null, remoteChanged: false },
+        acctMem: { dirty: false, baseline: null, remoteChanged: false }
+      };
+
+      function resetAllEditorSyncState() {
+        for (const key of Object.keys(editorSync)) {
+          editorSync[key].dirty = false;
+          editorSync[key].baseline = null;
+          editorSync[key].remoteChanged = false;
+        }
+        for (const id of [
+          "banner-settings-conflict",
+          "banner-mem-inst-conflict",
+          "banner-mem-index-conflict",
+          "banner-acct-mem-conflict"
+        ]) {
+          const el = document.getElementById(id);
+          if (el) {
+            el.hidden = true;
+            el.replaceChildren();
+          }
+        }
+      }
+
+      function computeSettingsBaseline(cfg) {
+        if (!cfg) return "";
+        const ro = cfg.models?.roleOverrides || {};
+        return JSON.stringify({
+          name: cfg.name ?? "",
+          goal: cfg.goal ?? "",
+          coordinatorModel: cfg.models?.coordinatorModel || "inherit",
+          defaultThreadModel: cfg.models?.defaultThreadModel || "inherit",
+          explorer: ro.explorer || "inherit",
+          implementer: ro.implementer || "inherit",
+          verifier: ro.verifier || "inherit",
+          prFixer: ro["pr-fixer"] || ro.pr_fixer || "inherit",
+          maxConcurrentThreads: cfg.orchestration?.maxConcurrentThreads ?? 5,
+          maxNewThreadsPerDay: cfg.orchestration?.maxNewThreadsPerDay ?? 200,
+          idleAutoResolveDays: cfg.orchestration?.idleAutoResolveDays ?? 7,
+          defaultWorkspaceMode: cfg.orchestration?.defaultWorkspaceMode || "share",
+          executionEngine: cfg.orchestration?.executionEngine || "swarm",
+          dispatchClaimTtlSeconds: cfg.orchestration?.dispatchClaimTtlSeconds ?? 600,
+          dispatchMatchTtlSeconds: cfg.orchestration?.dispatchMatchTtlSeconds ?? 300,
+          requireApprovalBeforeSpawn: cfg.orchestration?.requireApprovalBeforeSpawn !== false,
+          autoSpawnSwarmMonitor: cfg.orchestration?.autoSpawnSwarmMonitor === true,
+          instructions: cfg.instructions || "",
+          useAccountMemory: Boolean(cfg.memory?.useAccountMemory),
+          maxIndexLines: cfg.memory?.maxIndexLines ?? 200,
+          maxIndexChars: cfg.memory?.maxIndexChars ?? 16000,
+          autoPinLibraryTokenThreshold: cfg.memory?.autoPinLibraryTokenThreshold ?? 15000,
+          embeddingProvider: cfg.memory?.embeddingProvider || "",
+          cloudEmbeddingModel: cfg.memory?.cloudEmbeddingModel || "",
+          contextualHeaderMode: cfg.memory?.contextualHeaderMode || "structural_offline",
+          cloudPaidTierConfirmed: Boolean(cfg.memory?.cloudPaidTierConfirmed),
+          sandboxMode: cfg.environment?.sandboxMode || "inherit",
+          networkPolicy: cfg.environment?.networkPolicy || "inherit",
+          setupCommand: cfg.environment?.setupCommand || "",
+          envVars: Object.entries(cfg.environment?.envVars || {}).map(([k, v]) => `${k}=${v}`).join("\n"),
+          secretRefs: Array.isArray(cfg.environment?.secretRefs) ? cfg.environment.secretRefs.join(", ") : ""
+        });
+      }
+
+      function renderConflictBanner(bannerId, label, visible, onReload) {
+        const el = document.getElementById(bannerId);
+        if (!el) return;
+        if (!visible) {
+          el.hidden = true;
+          el.replaceChildren();
+          return;
+        }
+        el.hidden = false;
+        const msg = document.createElement("span");
+        msg.textContent = `${label} updated on disk — your unsaved edits are preserved.`;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "small";
+        btn.textContent = "Reload";
+        btn.addEventListener("click", () => {
+          onReload();
+          showToast(`Reloaded ${label} from disk`);
+        });
+        el.replaceChildren(msg, btn);
+      }
+
+      function syncSelectOptions(selectEl, optionsSpec, desiredValue) {
+        if (!selectEl) return;
+        const signature = JSON.stringify(optionsSpec);
+        if (document.activeElement === selectEl) {
+          if (!selectEl._deferredSyncBound) {
+            selectEl._deferredSyncBound = true;
+            selectEl.addEventListener("blur", () => {
+              if (selectEl._pendingSync) {
+                const pending = selectEl._pendingSync;
+                selectEl._pendingSync = null;
+                syncSelectOptions(selectEl, pending.optionsSpec, pending.desiredValue);
+              }
+            });
+          }
+          selectEl._pendingSync = { optionsSpec, desiredValue };
+          return;
+        }
+        selectEl._pendingSync = null;
+        if (selectEl.dataset.optionsSig !== signature) {
+          selectEl.replaceChildren();
+          for (const item of optionsSpec) {
+            const opt = document.createElement("option");
+            opt.value = item.value;
+            opt.textContent = item.label;
+            selectEl.appendChild(opt);
+          }
+          selectEl.dataset.optionsSig = signature;
+        }
+        const nextVal = String(desiredValue ?? "");
+        if (selectEl.value !== nextVal) {
+          selectEl.value = nextVal;
+        }
+      }
+
+      function captureFocusSnapshot(root) {
+        if (!root || getOpenModalDialog()) return null;
+        const active = document.activeElement;
+        if (!active || active === document.body || !root.contains(active)) return null;
+        const focusKey = active.getAttribute("data-focus-key") || "";
+        const replyTid = active.getAttribute("data-reply-tid") || "";
+        const elId = active.id || "";
+        if (!focusKey && !replyTid && !elId) return null;
+        let selStart = null;
+        let selEnd = null;
+        try {
+          if (typeof active.selectionStart === "number" && typeof active.selectionEnd === "number") {
+            selStart = active.selectionStart;
+            selEnd = active.selectionEnd;
+          }
+        } catch {}
+        return { focusKey, replyTid, elId, selStart, selEnd };
+      }
+
+      function restoreFocusSnapshot(root, snap) {
+        if (!root || !snap || getOpenModalDialog()) return;
+        const cur = document.activeElement;
+        if (cur && cur !== document.body && cur.isConnected && root.contains(cur)) {
+          return;
+        }
+        let target = null;
+        if (snap.focusKey) {
+          target = Array.from(root.querySelectorAll("[data-focus-key]")).find(
+            (el) => el.getAttribute("data-focus-key") === snap.focusKey
+          ) || null;
+        }
+        if (!target && snap.replyTid) {
+          target = Array.from(root.querySelectorAll("[data-reply-tid]")).find(
+            (el) => el.getAttribute("data-reply-tid") === snap.replyTid
+          ) || null;
+        }
+        if (!target && snap.elId) {
+          target = document.getElementById(snap.elId);
+          if (target && !root.contains(target)) target = null;
+        }
+        if (!target || target.disabled) return;
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          try { target.focus(); } catch {}
+        }
+        if (snap.selStart !== null && snap.selEnd !== null && typeof target.setSelectionRange === "function") {
+          try {
+            target.setSelectionRange(snap.selStart, snap.selEnd);
+          } catch {}
+        }
+      }
 
       function openConversationInHost(convId, label) {
         if (!convId) {
@@ -2617,6 +3317,7 @@
         if (!isSwarmThread(thread)) {
           sec.hidden = true;
           list.replaceChildren();
+          list.dataset.msgSig = "";
           return;
         }
         sec.hidden = false;
@@ -2631,9 +3332,23 @@
           list.replaceChildren(loading);
         }
         try {
-          const res = await api(`/api/swarm/thread-board?threadId=${encodeURIComponent(threadId)}&limit=100`);
+          const res = await api(`/api/swarm/thread-board?threadId=${encodeURIComponent(threadId)}&limit=100`, undefined, { timeoutMs: 30000 });
           if (inspectedThreadId !== threadId) return;
           lastLoadedBoardKey = `${threadId}:${Number(thread?.swarm_last_seq || 0)}:${String(thread?.swarm_state || "")}:${Number(state.swarm?.head || 0)}`;
+          const msgs = Array.isArray(res?.messages) ? res.messages : [];
+          const nextSig = JSON.stringify({
+            unsupported: res?.unsupportedReason || "",
+            msgs: msgs.map((m) => [m.seq, m.agent, m.time, m.text])
+          });
+          if (!opts.force && list.dataset.msgSig === nextSig && list.childElementCount > 0) {
+            return;
+          }
+          if (!opts.force && hasSelectionInside(list)) {
+            return;
+          }
+          const prevScroll = list.scrollTop;
+          const wasNearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 20;
+          list.dataset.msgSig = nextSig;
           list.replaceChildren();
           if (res?.unsupportedReason) {
             const note = document.createElement("div");
@@ -2642,7 +3357,6 @@
             list.appendChild(note);
             return;
           }
-          const msgs = Array.isArray(res?.messages) ? res.messages : [];
           if (msgs.length === 0) {
             const empty = document.createElement("div");
             empty.className = "muted";
@@ -2662,24 +3376,44 @@
             item.append(hdr, txt);
             list.appendChild(item);
           }
+          list.scrollTop = wasNearBottom ? list.scrollHeight : prevScroll;
         } catch (err) {
           if (inspectedThreadId !== threadId) return;
-          list.replaceChildren();
-          const errDiv = document.createElement("div");
-          errDiv.className = "muted";
-          errDiv.textContent = `Could not load Swarm board: ${err.message || "error"}`;
-          list.appendChild(errDiv);
+          setDialogAlert("dlg-thread-detail", `Could not load Swarm board: ${err.message || "error"}`, "error");
+          if (list.childElementCount === 0) {
+            const errDiv = document.createElement("div");
+            errDiv.className = "muted";
+            errDiv.textContent = `Could not load Swarm board: ${err.message || "error"}`;
+            list.replaceChildren(errDiv);
+          }
         }
       }
 
-      function populateThreadDetailModal(thread) {
+      function populateThreadDetailModal(thread, opts = {}) {
         if (!thread) return;
+        const isLiveRefresh = Boolean(opts.isLiveRefresh);
+        const isSameThread = inspectedThreadId === thread.thread_id;
         inspectedThreadId = thread.thread_id;
-        document.getElementById("dlg-td-title").textContent = thread.title;
-        document.getElementById("steer-thread-id").value = thread.thread_id;
+
+        const dlg = document.getElementById("dlg-thread-detail");
+        const dlgBody = dlg ? dlg.querySelector(".dialog-body") : null;
+        const telPre = document.getElementById("td-telemetry");
+        const boardList = document.getElementById("td-swarm-board-list");
+        const prevBodyScroll = dlgBody ? dlgBody.scrollTop : 0;
+        const prevTelScroll = telPre ? telPre.scrollTop : 0;
+        const prevBoardScroll = boardList ? boardList.scrollTop : 0;
+
+        const titleEl = document.getElementById("dlg-td-title");
+        if (titleEl && titleEl.textContent !== thread.title) {
+          titleEl.textContent = thread.title;
+        }
+        const steerIdEl = document.getElementById("steer-thread-id");
+        if (steerIdEl && steerIdEl.value !== thread.thread_id) {
+          steerIdEl.value = thread.thread_id;
+        }
 
         const btnOpenConv = document.getElementById("btn-td-open-conv");
-        btnOpenConv.hidden = !thread.conversation_id;
+        if (btnOpenConv) btnOpenConv.hidden = !thread.conversation_id;
 
         let globs = [];
         try {
@@ -2699,10 +3433,15 @@
           ...(globs.length ? [`Owned Globs: ${globs.join(", ")}`] : []),
           `Estimated Tokens: ${(thread.token_usage_est || 0).toLocaleString()}`
         ];
-        document.getElementById("td-meta").textContent = metaLines.join("\n");
+        const nextMetaText = metaLines.join("\n");
+        const metaEl = document.getElementById("td-meta");
+        if (metaEl && metaEl.textContent !== nextMetaText) {
+          metaEl.textContent = nextMetaText;
+        }
 
         const wtSection = document.getElementById("td-worktree-section");
         const wtListEl = document.getElementById("td-worktree-list");
+        const wtStatusEl = document.getElementById("td-wt-status");
         if (wtSection && wtListEl) {
           const wtEntries =
             thread.worktrees && typeof thread.worktrees === "object"
@@ -2712,12 +3451,30 @@
           const showWt = Boolean(thread.worktree_path || wtEntries.length > 0 || (hasRepos && thread.workspace_mode === "worktree"));
           wtSection.hidden = !showWt;
           if (showWt) {
+            const inspected = worktreeInspectedStatus.get(thread.thread_id);
             const lines = wtEntries.length
               ? wtEntries.map((e) => `${e.repoName || e.repoId}: ${e.worktreePath} (${e.branchName || ""})`)
               : thread.worktree_path
                 ? [thread.worktree_path]
                 : ["No worktree materialized yet (click Inspect Status to check)."];
-            wtListEl.textContent = lines.join("\n");
+            const nextWtListText = lines.join("\n");
+            if (!isLiveRefresh || !inspected) {
+              if (wtListEl.textContent !== nextWtListText) {
+                wtListEl.textContent = nextWtListText;
+              }
+            }
+            if (wtStatusEl) {
+              if (inspected) {
+                wtStatusEl.textContent = inspected;
+                wtStatusEl.hidden = false;
+              } else if (!isLiveRefresh || !isSameThread) {
+                wtStatusEl.textContent = "";
+                wtStatusEl.hidden = true;
+              }
+            }
+          } else if (wtStatusEl && (!isLiveRefresh || !isSameThread)) {
+            wtStatusEl.textContent = "";
+            wtStatusEl.hidden = true;
           }
         }
 
@@ -2730,12 +3487,20 @@
         const telLines = telemetry.length
           ? telemetry.map((ev) => `[${ev.at || ""}] (${ev.type || "event"}) ${ev.tool ? ev.tool + " " : ""}${ev.text || ev.args || ""}`.trim())
           : [thread.blocking_question || thread.last_summary || thread.description || "No telemetry events recorded yet."];
-        document.getElementById("td-telemetry-code").textContent = telLines.join("\n");
+        const nextTelText = telLines.join("\n");
+        const telCodeEl = document.getElementById("td-telemetry-code");
+        if (telCodeEl && telCodeEl.textContent !== nextTelText) {
+          const telWasAtBottom = telPre ? (telPre.scrollHeight - telPre.scrollTop - telPre.clientHeight < 20) : false;
+          telCodeEl.textContent = nextTelText;
+          if (telPre) {
+            telPre.scrollTop = isLiveRefresh && !telWasAtBottom ? prevTelScroll : (telWasAtBottom ? telPre.scrollHeight : prevTelScroll);
+          }
+        }
 
         const sec = document.getElementById("td-swarm-board-section");
         if (sec) {
           sec.hidden = !isSwarmThread(thread);
-          if (!sec.hidden && document.getElementById("dlg-thread-detail")?.open) {
+          if (!sec.hidden && dlg?.open) {
             loadThreadSwarmBoard(thread.thread_id).catch(() => {});
           }
         }
@@ -2747,18 +3512,37 @@
         if (steerInput) steerInput.disabled = isKilledSwarm;
         if (steerBtn) steerBtn.disabled = isKilledSwarm;
         if (steerHint) {
-          steerHint.textContent = isKilledSwarm
+          const nextHint = isKilledSwarm
             ? `Worker @${thread.swarm_member_name} is killed and cannot be steered. Start a new thread to continue.`
             : "Dispatches to the Swarm Coordinator board, Sidecar SDK, or headless worker.";
+          if (steerHint.textContent !== nextHint) steerHint.textContent = nextHint;
           steerHint.style.color = isKilledSwarm ? "var(--ph-warn)" : "";
+        }
+
+        if (isLiveRefresh) {
+          if (dlgBody) dlgBody.scrollTop = prevBodyScroll;
+          if (boardList) boardList.scrollTop = prevBoardScroll;
         }
       }
 
       function openThreadDetailDialog(thread) {
         lastLoadedBoardKey = "";
-        populateThreadDetailModal(thread);
+        populateThreadDetailModal(thread, { isLiveRefresh: false });
         openDialog("dlg-thread-detail");
+        const dlgBody = document.querySelector("#dlg-thread-detail .dialog-body");
+        if (dlgBody) dlgBody.scrollTop = 0;
         loadThreadSwarmBoard(thread.thread_id, { force: true }).catch(() => {});
+      }
+
+      function hasSelectionInside(el) {
+        if (!el || typeof window.getSelection !== "function") return false;
+        try {
+          const sel = window.getSelection();
+          if (!sel || sel.isCollapsed) return false;
+          return el.contains(sel.anchorNode) || el.contains(sel.focusNode);
+        } catch {
+          return false;
+        }
       }
 
       async function loadProjectSwarmBoard(opts = {}) {
@@ -2768,7 +3552,7 @@
         const msgBox = document.getElementById("sb-messages");
         if (!sumEl || !rosterEl || !msgBox) return;
 
-        const boardKey = `${state.activeProjectId || ""}:${swarmBoardMemberFilter}:${Number(state.swarm?.head || 0)}:${Number(state.swarm?.counts?.total || 0)}:${Number(state.swarm?.counts?.working || 0)}:${Number(state.swarm?.counts?.waiting || 0)}:${String(state.swarm?.unsupportedReason || "")}:${String(lastSeenVersion || "")}`;
+        const boardKey = `${state.activeProjectId || ""}:${swarmBoardMemberFilter}:${Number(state.swarm?.head || 0)}:${Number(state.swarm?.counts?.total || 0)}:${Number(state.swarm?.counts?.working || 0)}:${Number(state.swarm?.counts?.waiting || 0)}:${Number(state.swarm?.counts?.killed || 0)}:${String(state.swarm?.unsupportedReason || "")}:${String(state.swarm?.title || "")}`;
         if (!opts.force && lastLoadedProjectBoardKey === boardKey && msgBox.childElementCount > 0) {
           return;
         }
@@ -2781,9 +3565,10 @@
         try {
           const params = new URLSearchParams({ limit: "150" });
           if (swarmBoardMemberFilter) params.set("member", swarmBoardMemberFilter);
-          const data = await api(`/api/swarm/board?${params.toString()}`);
+          const data = await api(`/api/swarm/board?${params.toString()}`, undefined, { timeoutMs: 30000 });
           if (dlg && !dlg.open && !opts.force) return;
-          lastLoadedProjectBoardKey = `${state.activeProjectId || ""}:${swarmBoardMemberFilter}:${Number(data?.head || state.swarm?.head || 0)}:${Number(data?.counts?.total || 0)}:${Number(data?.counts?.working || 0)}:${Number(data?.counts?.waiting || 0)}:${String(data?.unsupportedReason || "")}:${String(lastSeenVersion || "")}`;
+          if (dlg) clearDialogAlert(dlg);
+          lastLoadedProjectBoardKey = `${state.activeProjectId || ""}:${swarmBoardMemberFilter}:${Number(data?.head || state.swarm?.head || 0)}:${Number(data?.counts?.total || 0)}:${Number(data?.counts?.working || 0)}:${Number(data?.counts?.waiting || 0)}:${Number(data?.counts?.killed || 0)}:${String(data?.unsupportedReason || "")}:${String(data?.title || state.swarm?.title || "")}`;
 
           const wCount = Number(data?.counts?.working || 0);
           const wtCount = Number(data?.counts?.waiting || 0);
@@ -2793,53 +3578,77 @@
             ? `${titleLabel} • Head #${Number(data?.head || 0)} • ${wCount} working • ${wtCount} waiting${kCount > 0 ? ` • ${kCount} killed` : ""}`
             : (data?.unsupportedReason ? `Swarm disabled (${data.unsupportedReason})` : "No active Swarm yet");
 
-          rosterEl.replaceChildren();
           const members = Array.isArray(data?.members) ? data.members : [];
-          const btnAll = document.createElement("button");
-          btnAll.type = "button";
-          btnAll.className = swarmBoardMemberFilter === "" ? "primary small" : "small";
-          btnAll.textContent = `All (${members.length})`;
-          btnAll.addEventListener("click", () => {
-            swarmBoardMemberFilter = "";
-            loadProjectSwarmBoard({ force: true, scrollToBottom: true }).catch(() => {});
+          const rosterSig = JSON.stringify({
+            filter: swarmBoardMemberFilter,
+            members: members.map((m) => [m.name, m.status, m.model, m.conversation_id])
           });
-          rosterEl.appendChild(btnAll);
-
-          for (const m of members) {
-            const chip = document.createElement("div");
-            chip.style.cssText = "display:inline-flex;align-items:center;gap:4px;border:1px solid var(--ph-border);border-radius:6px;padding:2px 6px;background:var(--ph-surface-2)";
-            const filterBtn = document.createElement("button");
-            filterBtn.type = "button";
-            filterBtn.className = swarmBoardMemberFilter === m.name ? "primary small" : "small";
-            filterBtn.textContent = `@${m.name}`;
-            filterBtn.addEventListener("click", () => {
-              swarmBoardMemberFilter = swarmBoardMemberFilter === m.name ? "" : m.name;
+          if (rosterEl.dataset.rosterSig !== rosterSig || opts.force) {
+            rosterEl.dataset.rosterSig = rosterSig;
+            rosterEl.replaceChildren();
+            const btnAll = document.createElement("button");
+            btnAll.type = "button";
+            btnAll.className = swarmBoardMemberFilter === "" ? "primary small" : "small";
+            btnAll.textContent = `All (${members.length})`;
+            btnAll.addEventListener("click", () => {
+              swarmBoardMemberFilter = "";
               loadProjectSwarmBoard({ force: true, scrollToBottom: true }).catch(() => {});
             });
-            chip.appendChild(filterBtn);
+            rosterEl.appendChild(btnAll);
 
-            const stBadge = document.createElement("span");
-            stBadge.className = `badge ${m.status === "working" ? "ok" : m.status === "killed" ? "err" : ""}`;
-            stBadge.textContent = m.status || "waiting";
-            chip.appendChild(stBadge);
+            for (const m of members) {
+              const chip = document.createElement("div");
+              chip.style.cssText = "display:inline-flex;align-items:center;gap:4px;border:1px solid var(--ph-border);border-radius:6px;padding:2px 6px;background:var(--ph-surface-2)";
+              const filterBtn = document.createElement("button");
+              filterBtn.type = "button";
+              filterBtn.className = swarmBoardMemberFilter === m.name ? "primary small" : "small";
+              filterBtn.textContent = `@${m.name}`;
+              filterBtn.addEventListener("click", () => {
+                swarmBoardMemberFilter = swarmBoardMemberFilter === m.name ? "" : m.name;
+                loadProjectSwarmBoard({ force: true, scrollToBottom: true }).catch(() => {});
+              });
+              chip.appendChild(filterBtn);
 
-            if (m.model) {
-              const modBadge = document.createElement("span");
-              modBadge.className = "badge mono";
-              modBadge.textContent = m.model;
-              chip.appendChild(modBadge);
+              const stBadge = document.createElement("span");
+              stBadge.className = `badge ${m.status === "working" ? "ok" : m.status === "killed" ? "err" : ""}`;
+              stBadge.textContent = m.status || "waiting";
+              chip.appendChild(stBadge);
+
+              if (m.model) {
+                const modBadge = document.createElement("span");
+                modBadge.className = "badge mono";
+                modBadge.textContent = m.model;
+                chip.appendChild(modBadge);
+              }
+              if (m.conversation_id) {
+                const chatBtn = document.createElement("button");
+                chatBtn.type = "button";
+                chatBtn.className = "small";
+                chatBtn.textContent = "Chat ↗";
+                chatBtn.addEventListener("click", () => openConversationInHost(m.conversation_id, `@${m.name}`));
+                chip.appendChild(chatBtn);
+              }
+              rosterEl.appendChild(chip);
             }
-            if (m.conversation_id) {
-              const chatBtn = document.createElement("button");
-              chatBtn.type = "button";
-              chatBtn.className = "small";
-              chatBtn.textContent = "Chat ↗";
-              chatBtn.addEventListener("click", () => openConversationInHost(m.conversation_id, `@${m.name}`));
-              chip.appendChild(chatBtn);
-            }
-            rosterEl.appendChild(chip);
           }
 
+          const msgs = Array.isArray(data?.messages) ? data.messages : [];
+          const nextMsgSig = JSON.stringify({
+            unsupported: data?.unsupportedReason || "",
+            active: Boolean(data?.active),
+            filter: swarmBoardMemberFilter,
+            msgs: msgs.map((m) => [m.seq, m.agent, m.time, m.text])
+          });
+          if (!opts.force && nextMsgSig === lastRenderedSwarmBoardMsgSig && msgBox.childElementCount > 0) {
+            return;
+          }
+          if (!opts.force && hasSelectionInside(msgBox)) {
+            return;
+          }
+
+          const prevScrollTop = msgBox.scrollTop;
+          const wasNearBottom = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight < 24;
+          lastRenderedSwarmBoardMsgSig = nextMsgSig;
           msgBox.replaceChildren();
           if (data?.unsupportedReason) {
             const note = document.createElement("div");
@@ -2848,7 +3657,6 @@
             msgBox.appendChild(note);
             return;
           }
-          const msgs = Array.isArray(data?.messages) ? data.messages : [];
           if (!data?.active && msgs.length === 0) {
             const empty = document.createElement("div");
             empty.className = "muted";
@@ -2877,21 +3685,28 @@
             item.append(hdr, txt);
             msgBox.appendChild(item);
           }
-          if (opts.scrollToBottom) {
+          if (opts.scrollToBottom || wasNearBottom) {
             msgBox.scrollTop = msgBox.scrollHeight;
+          } else {
+            msgBox.scrollTop = prevScrollTop;
           }
         } catch (err) {
-          msgBox.replaceChildren();
-          const errDiv = document.createElement("div");
-          errDiv.className = "muted";
-          errDiv.textContent = `Could not load Swarm board: ${err.message || "error"}`;
-          msgBox.appendChild(errDiv);
+          if (dlg && dlg.open) {
+            setDialogAlert(dlg, `Could not load Swarm board: ${err.message || "error"}`, "error");
+          }
+          if (msgBox.childElementCount === 0) {
+            const errDiv = document.createElement("div");
+            errDiv.className = "muted";
+            errDiv.textContent = `Could not load Swarm board: ${err.message || "error"}`;
+            msgBox.replaceChildren(errDiv);
+          }
         }
       }
 
       function openSwarmBoardModal() {
         if (!state.initialized || !state.config) return;
         lastLoadedProjectBoardKey = "";
+        lastRenderedSwarmBoardMsgSig = "";
         openDialog("dlg-swarm-board");
         loadProjectSwarmBoard({ force: true, scrollToBottom: true }).catch(() => {});
       }
@@ -2919,21 +3734,55 @@
         return { hidden: true, className: "badge", text: "" };
       }
 
+      function renderTabById(tabId) {
+        if (!state.initialized || !state.config) return;
+        const cfg = state.config;
+        const threads = state.threads || [];
+        const panelMap = {
+          "tab-overview": "panel-overview",
+          "tab-threads": "panel-threads",
+          "tab-library": "panel-library",
+          "tab-memory": "panel-memory",
+          "tab-prs": "panel-prs",
+          "tab-settings": "panel-settings"
+        };
+        const panelEl = document.getElementById(panelMap[tabId] || "");
+        const focusSnap = captureFocusSnapshot(panelEl);
+
+        if (tabId === "tab-overview") {
+          renderOverview(cfg, threads);
+        } else if (tabId === "tab-threads") {
+          renderThreads(threads);
+        } else if (tabId === "tab-library") {
+          renderLibrary(state.library);
+        } else if (tabId === "tab-memory") {
+          renderMemory(state.memory, cfg);
+        } else if (tabId === "tab-prs") {
+          renderPrs(state.repositories || [], state.pullRequests || []);
+        } else if (tabId === "tab-settings") {
+          renderSettings(cfg, state.routines || [], state.snapshots || [], state.diagnostics || null);
+        }
+
+        dirtyTabs.delete(tabId);
+        restoreFocusSnapshot(panelEl, focusSnap);
+      }
+
       function renderAll() {
         try {
           const switcher = document.getElementById("project-switcher");
           if (switcher) {
-            switcher.replaceChildren();
             const showArchived = Boolean(document.getElementById("chk-show-archived")?.checked);
             const projects = state.projects || [];
             const visibleProjects = projects.filter(
               (p) => showArchived || p.status !== "archived" || p.projectId === state.activeProjectId
             );
+            const optionsSpec = [];
+            let desiredVal = "";
             if (visibleProjects.length === 0) {
-              const opt = document.createElement("option");
-              opt.value = "";
-              opt.textContent = projects.length > 0 ? "Only archived projects (enable in Settings)" : "No projects yet";
-              switcher.appendChild(opt);
+              optionsSpec.push({
+                value: "",
+                label: projects.length > 0 ? "Only archived projects (enable in Settings)" : "No projects yet"
+              });
             } else {
               const sorted = [...visibleProjects].sort(
                 (a, b) =>
@@ -2941,13 +3790,16 @@
                   String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
               );
               for (const p of sorted) {
-                const opt = document.createElement("option");
-                opt.value = p.projectId;
-                opt.textContent = `${p.starred ? "★ " : ""}${p.name}${p.status !== "active" ? ` (${p.status})` : ""}`;
-                if (p.projectId === state.activeProjectId) opt.selected = true;
-                switcher.appendChild(opt);
+                optionsSpec.push({
+                  value: p.projectId,
+                  label: `${p.starred ? "★ " : ""}${p.name}${p.status !== "active" ? ` (${p.status})` : ""}`
+                });
               }
+              desiredVal = sorted.some((p) => p.projectId === state.activeProjectId)
+                ? state.activeProjectId
+                : sorted[0].projectId;
             }
+            syncSelectOptions(switcher, optionsSpec, desiredVal);
           }
 
           const badge = document.getElementById("status-badge");
@@ -2980,6 +3832,9 @@
             selectedSuggestedIds.clear();
             swarmBoardMemberFilter = "";
             lastLoadedProjectBoardKey = "";
+            lastRenderedSwarmBoardMsgSig = "";
+            worktreeInspectedStatus.clear();
+            resetAllEditorSyncState();
           }
           const welcomeEl = document.getElementById("overview-welcome-card");
           const dashEl = document.getElementById("overview-dashboard");
@@ -3019,17 +3874,15 @@
           if (cntLibrary) cntLibrary.textContent = `(${(state.library?.items || []).length})`;
           if (cntPrs) cntPrs.textContent = `(${(state.pullRequests || []).length})`;
 
-          renderOverview(cfg, threads);
-          renderThreads(threads);
-          renderLibrary(state.library);
-          renderMemory(state.memory, cfg);
-          renderPrs(state.repositories || [], state.pullRequests || []);
-          renderSettings(cfg, state.routines || [], state.snapshots || [], state.diagnostics || null);
+          for (const tid of ALL_TAB_IDS) {
+            dirtyTabs.add(tid);
+          }
+          renderTabById(getActiveTabId());
 
           const detailDlg = document.getElementById("dlg-thread-detail");
           if (detailDlg && detailDlg.open && inspectedThreadId) {
             const refreshedThread = threads.find((t) => t.thread_id === inspectedThreadId);
-            if (refreshedThread) populateThreadDetailModal(refreshedThread);
+            if (refreshedThread) populateThreadDetailModal(refreshedThread, { isLiveRefresh: true });
           }
           const swarmBoardDlg = document.getElementById("dlg-swarm-board");
           if (swarmBoardDlg && swarmBoardDlg.open) {
@@ -3137,6 +3990,7 @@
           const cardBtn = document.createElement("button");
           cardBtn.type = "button";
           cardBtn.className = "context-card";
+          cardBtn.setAttribute("data-focus-key", `ctx-card-${tabId}`);
           const kicker = document.createElement("span");
           kicker.className = "context-card-kicker";
           const kLabel = document.createElement("span");
@@ -3405,6 +4259,7 @@
                 const btnRetry = document.createElement("button");
                 btnRetry.type = "button";
                 btnRetry.className = "primary small";
+                btnRetry.setAttribute("data-focus-key", `ov-retry-${t.thread_id}`);
                 btnRetry.textContent = "↻ Retry";
                 btnRetry.addEventListener("click", async () => {
                   try {
@@ -3414,16 +4269,24 @@
                 const btnDismiss = document.createElement("button");
                 btnDismiss.type = "button";
                 btnDismiss.className = "small";
+                btnDismiss.setAttribute("data-focus-key", `ov-dismiss-err-${t.thread_id}`);
                 btnDismiss.textContent = "Dismiss";
-                btnDismiss.addEventListener("click", async () => {
-                  try {
-                    await api("/api/threads/action", { action: "dismiss", threadId: t.thread_id });
-                    await refreshState();
-                  } catch (err) { showToast(err.message, true); }
+                btnDismiss.addEventListener("click", () => {
+                  openConfirmDialog({
+                    title: "Dismiss Thread",
+                    message: `Dismiss failed task "${t.title}"? This removes it from your active queue.`,
+                    confirmLabel: "Dismiss",
+                    onConfirm: async () => {
+                      await api("/api/threads/action", { action: "dismiss", threadId: t.thread_id });
+                      showToast(`Dismissed "${t.title}"`);
+                      await refreshState();
+                    }
+                  });
                 });
                 const btnDet = document.createElement("button");
                 btnDet.type = "button";
                 btnDet.className = "small";
+                btnDet.setAttribute("data-focus-key", `ov-det-err-${t.thread_id}`);
                 btnDet.textContent = "Details";
                 btnDet.addEventListener("click", () => openThreadDetailDialog(t));
                 errActions.append(btnRetry, btnDismiss, btnDet);
@@ -3431,6 +4294,7 @@
                   const btnOpen = document.createElement("button");
                   btnOpen.type = "button";
                   btnOpen.className = "small";
+                  btnOpen.setAttribute("data-focus-key", `ov-chat-err-${t.thread_id}`);
                   btnOpen.textContent = "↗ Open Chat";
                   btnOpen.addEventListener("click", () => openConversationInHost(t.conversation_id, t.title));
                   errActions.appendChild(btnOpen);
@@ -3459,6 +4323,7 @@
                 const btnReply = document.createElement("button");
                 btnReply.type = "button";
                 btnReply.className = "primary small";
+                btnReply.setAttribute("data-focus-key", `ov-reply-${t.thread_id}`);
                 btnReply.textContent = "Reply";
                 btnReply.addEventListener("click", async () => {
                   if (!inp.value.trim()) { inp.focus(); return; }
@@ -3468,6 +4333,7 @@
                 const btnApprove = document.createElement("button");
                 btnApprove.type = "button";
                 btnApprove.className = "small";
+                btnApprove.setAttribute("data-focus-key", `ov-approve-${t.thread_id}`);
                 btnApprove.textContent = "✓ Approve";
                 btnApprove.addEventListener("click", async () => {
                   try { await sendThreadReplyOrSteer(t, "Approved. Please proceed."); } catch (err) { showToast(err.message, true); }
@@ -3476,6 +4342,7 @@
                 const btnDet = document.createElement("button");
                 btnDet.type = "button";
                 btnDet.className = "small";
+                btnDet.setAttribute("data-focus-key", `ov-det-wait-${t.thread_id}`);
                 btnDet.textContent = "Details";
                 btnDet.addEventListener("click", () => openThreadDetailDialog(t));
 
@@ -3484,6 +4351,7 @@
                   const btnOpen = document.createElement("button");
                   btnOpen.type = "button";
                   btnOpen.className = "small";
+                  btnOpen.setAttribute("data-focus-key", `ov-chat-wait-${t.thread_id}`);
                   btnOpen.textContent = "↗ Open Chat";
                   btnOpen.addEventListener("click", () => openConversationInHost(t.conversation_id, t.title));
                   replyRow.appendChild(btnOpen);
@@ -3516,6 +4384,7 @@
                 const btnStart = document.createElement("button");
                 btnStart.type = "button";
                 btnStart.className = "primary small";
+                btnStart.setAttribute("data-focus-key", `ov-start-${t.thread_id}`);
                 btnStart.textContent = "▶ Run";
                 btnStart.addEventListener("click", async () => {
                   try {
@@ -3525,25 +4394,38 @@
                 const btnDismiss = document.createElement("button");
                 btnDismiss.type = "button";
                 btnDismiss.className = "small";
+                btnDismiss.setAttribute("data-focus-key", `ov-dismiss-sug-${t.thread_id}`);
                 btnDismiss.textContent = "Dismiss";
-                btnDismiss.addEventListener("click", async () => {
-                  try {
-                    await api("/api/threads/action", { action: "dismiss", threadId: t.thread_id });
-                    await refreshState();
-                  } catch (err) { showToast(err.message, true); }
+                btnDismiss.addEventListener("click", () => {
+                  openConfirmDialog({
+                    title: "Dismiss Suggested Task",
+                    message: `Dismiss suggested task "${t.title}"? This removes it from your active suggestions.`,
+                    confirmLabel: "Dismiss",
+                    onConfirm: async () => {
+                      await api("/api/threads/action", { action: "dismiss", threadId: t.thread_id });
+                      showToast(`Dismissed "${t.title}"`);
+                      await refreshState();
+                    }
+                  });
                 });
                 actions.append(btnStart, btnDismiss);
               } else if (bucketKey === "working") {
                 const btnInt = document.createElement("button");
                 btnInt.type = "button";
                 btnInt.className = "danger small";
+                btnInt.setAttribute("data-focus-key", `ov-interrupt-${t.thread_id}`);
                 btnInt.textContent = "⏸ Interrupt";
-                btnInt.addEventListener("click", async () => {
-                  try {
-                    await api("/api/threads/action", { action: "interrupt", threadId: t.thread_id });
-                    showToast(`Interrupted ${t.title}`);
-                    await refreshState();
-                  } catch (err) { showToast(err.message, true); }
+                btnInt.addEventListener("click", () => {
+                  openConfirmDialog({
+                    title: "Interrupt Running Thread",
+                    message: `Interrupt active worker "${t.title}"? Any in-flight step will be halted.`,
+                    confirmLabel: "Interrupt",
+                    onConfirm: async () => {
+                      await api("/api/threads/action", { action: "interrupt", threadId: t.thread_id }, { timeoutMs: 30000 });
+                      showToast(`Interrupted ${t.title}`);
+                      await refreshState();
+                    }
+                  });
                 });
                 actions.appendChild(btnInt);
               }
@@ -3552,6 +4434,7 @@
                 const btnDet = document.createElement("button");
                 btnDet.type = "button";
                 btnDet.className = "small";
+                btnDet.setAttribute("data-focus-key", `ov-det-${t.thread_id}`);
                 btnDet.textContent = "Details";
                 btnDet.addEventListener("click", () => openThreadDetailDialog(t));
                 actions.appendChild(btnDet);
@@ -3561,6 +4444,7 @@
                 const btnOpen = document.createElement("button");
                 btnOpen.type = "button";
                 btnOpen.className = "small";
+                btnOpen.setAttribute("data-focus-key", `ov-chat-${t.thread_id}`);
                 btnOpen.textContent = "↗ Open Chat";
                 btnOpen.addEventListener("click", () => openConversationInHost(t.conversation_id, t.title));
                 actions.appendChild(btnOpen);
@@ -3572,6 +4456,7 @@
                 const btnRes = document.createElement("button");
                 btnRes.type = "button";
                 btnRes.className = "small";
+                btnRes.setAttribute("data-focus-key", `ov-resolve-${t.thread_id}`);
                 btnRes.textContent = "✓ Mark Resolved";
                 btnRes.addEventListener("click", async () => {
                   try {
@@ -3625,21 +4510,15 @@
         const repoSelect = document.getElementById("filter-repo");
         const prevRepo = repoSelect.value || "all";
         const repos = state.repositories || [];
-        repoSelect.replaceChildren();
-        const optAll = document.createElement("option");
-        optAll.value = "all";
-        optAll.textContent = "All Repos";
-        repoSelect.appendChild(optAll);
-        for (const r of repos) {
-          const opt = document.createElement("option");
-          opt.value = r.repo_id;
-          opt.textContent = r.name;
-          repoSelect.appendChild(opt);
-        }
-        repoSelect.value = repos.some((r) => r.repo_id === prevRepo) ? prevRepo : "all";
+        const repoOptionsSpec = [
+          { value: "all", label: "All Repos" },
+          ...repos.map((r) => ({ value: r.repo_id, label: r.name }))
+        ];
+        const desiredRepo = repos.some((r) => r.repo_id === prevRepo) ? prevRepo : "all";
+        syncSelectOptions(repoSelect, repoOptionsSpec, desiredRepo);
 
         const bucketFilter = document.getElementById("filter-bucket").value;
-        const repoFilter = repoSelect.value;
+        const repoFilter = repoSelect.value || "all";
         const roleFilter = document.getElementById("filter-role").value;
         const modeFilter = document.getElementById("filter-mode").value;
 
@@ -3721,6 +4600,7 @@
             const b1 = document.createElement("button");
             b1.type = "button";
             b1.className = "primary small";
+            b1.setAttribute("data-focus-key", `th-start-${t.thread_id}`);
             b1.textContent = "▶ Start";
             b1.addEventListener("click", async () => {
               try {
@@ -3733,13 +4613,19 @@
             const bInt = document.createElement("button");
             bInt.type = "button";
             bInt.className = "danger small";
+            bInt.setAttribute("data-focus-key", `th-interrupt-${t.thread_id}`);
             bInt.textContent = "⏸ Interrupt";
-            bInt.addEventListener("click", async () => {
-              try {
-                await api("/api/threads/action", { action: "interrupt", threadId: t.thread_id });
-                showToast(`Interrupted ${t.title}`);
-                await refreshState();
-              } catch (e) { showToast(e.message, true); }
+            bInt.addEventListener("click", () => {
+              openConfirmDialog({
+                title: "Interrupt Running Thread",
+                message: `Interrupt active worker "${t.title}"? Any in-flight step will be halted.`,
+                confirmLabel: "Interrupt",
+                onConfirm: async () => {
+                  await api("/api/threads/action", { action: "interrupt", threadId: t.thread_id }, { timeoutMs: 30000 });
+                  showToast(`Interrupted ${t.title}`);
+                  await refreshState();
+                }
+              });
             });
             bar.appendChild(bInt);
           }
@@ -3747,6 +4633,7 @@
             const bOpen = document.createElement("button");
             bOpen.type = "button";
             bOpen.className = "small";
+            bOpen.setAttribute("data-focus-key", `th-chat-${t.thread_id}`);
             bOpen.textContent = "↗ Open Thread";
             bOpen.addEventListener("click", () => openConversationInHost(t.conversation_id, t.title));
             bar.appendChild(bOpen);
@@ -3754,6 +4641,7 @@
           const bInspect = document.createElement("button");
           bInspect.type = "button";
           bInspect.className = "small";
+          bInspect.setAttribute("data-focus-key", `th-inspect-${t.thread_id}`);
           bInspect.textContent = "Inspect / Steer";
           bInspect.addEventListener("click", () => openThreadDetailDialog(t));
           bar.appendChild(bInspect);
@@ -3764,6 +4652,7 @@
             const bRes = document.createElement("button");
             bRes.type = "button";
             bRes.className = "small";
+            bRes.setAttribute("data-focus-key", `th-resolve-${t.thread_id}`);
             bRes.textContent = "✓ Mark Resolved";
             bRes.addEventListener("click", async () => {
               try {
@@ -3883,25 +4772,83 @@
       function renderMemory(mem, cfg) {
         if (!mem) return;
         const memInstEl = document.getElementById("mem-instructions-editor");
-        if (memInstEl && document.activeElement !== memInstEl) {
-          memInstEl.value = cfg.instructions || "";
+        const incomingInst = String(cfg.instructions || "");
+        if (!editorSync.memInstructions.dirty) {
+          if (memInstEl && document.activeElement !== memInstEl && memInstEl.value !== incomingInst) {
+            memInstEl.value = incomingInst;
+          }
+          editorSync.memInstructions.baseline = incomingInst;
+          editorSync.memInstructions.remoteChanged = false;
+        } else if (editorSync.memInstructions.baseline !== null && incomingInst !== editorSync.memInstructions.baseline) {
+          editorSync.memInstructions.remoteChanged = true;
         }
+        renderConflictBanner(
+          "banner-mem-inst-conflict",
+          "Standing Instructions",
+          editorSync.memInstructions.dirty && editorSync.memInstructions.remoteChanged,
+          () => {
+            editorSync.memInstructions.dirty = false;
+            editorSync.memInstructions.baseline = null;
+            editorSync.memInstructions.remoteChanged = false;
+            if (state.memory && state.config) renderMemory(state.memory, state.config);
+          }
+        );
         updateMemInstructionsHints(
-          memInstEl && document.activeElement === memInstEl ? memInstEl.value : (cfg.instructions || "")
+          memInstEl && (editorSync.memInstructions.dirty || document.activeElement === memInstEl)
+            ? memInstEl.value
+            : incomingInst
         );
 
         const editor = document.getElementById("mem-index-editor");
-        if (document.activeElement !== editor) {
-          editor.value = mem.indexContent || "";
+        const incomingIndex = String(mem.indexContent || "");
+        if (!editorSync.memIndex.dirty) {
+          if (editor && document.activeElement !== editor && editor.value !== incomingIndex) {
+            editor.value = incomingIndex;
+          }
+          editorSync.memIndex.baseline = incomingIndex;
+          editorSync.memIndex.remoteChanged = false;
+        } else if (editorSync.memIndex.baseline !== null && incomingIndex !== editorSync.memIndex.baseline) {
+          editorSync.memIndex.remoteChanged = true;
         }
+        renderConflictBanner(
+          "banner-mem-index-conflict",
+          "MEMORY.md",
+          editorSync.memIndex.dirty && editorSync.memIndex.remoteChanged,
+          () => {
+            editorSync.memIndex.dirty = false;
+            editorSync.memIndex.baseline = null;
+            editorSync.memIndex.remoteChanged = false;
+            if (state.memory && state.config) renderMemory(state.memory, state.config);
+          }
+        );
+
         const meter = document.getElementById("mem-meter");
         meter.textContent = `${mem.lineCount}/${cfg.memory.maxIndexLines} lines • ${mem.charCount}/${cfg.memory.maxIndexChars} chars`;
         meter.className = `badge ${mem.lineCount > 180 ? "warn" : "ok"}`;
 
         const acctEl = document.getElementById("acct-mem-editor");
-        if (acctEl && document.activeElement !== acctEl) {
-          acctEl.value = state.accountMemoryContent || "";
+        const incomingAcct = String(state.accountMemoryContent || "");
+        if (!editorSync.acctMem.dirty) {
+          if (acctEl && document.activeElement !== acctEl && acctEl.value !== incomingAcct) {
+            acctEl.value = incomingAcct;
+          }
+          editorSync.acctMem.baseline = incomingAcct;
+          editorSync.acctMem.remoteChanged = false;
+        } else if (editorSync.acctMem.baseline !== null && incomingAcct !== editorSync.acctMem.baseline) {
+          editorSync.acctMem.remoteChanged = true;
         }
+        renderConflictBanner(
+          "banner-acct-mem-conflict",
+          "ACCOUNT_MEMORY.md",
+          editorSync.acctMem.dirty && editorSync.acctMem.remoteChanged,
+          () => {
+            editorSync.acctMem.dirty = false;
+            editorSync.acctMem.baseline = null;
+            editorSync.acctMem.remoteChanged = false;
+            if (state.memory && state.config) renderMemory(state.memory, state.config);
+          }
+        );
+
         const acctEnabled = Boolean(cfg.memory?.useAccountMemory);
         const acctToggle = document.getElementById("mem-toggle-acct-mem");
         if (acctToggle) {
@@ -3959,6 +4906,7 @@
           const bView = document.createElement("button");
           bView.type = "button";
           bView.className = "small";
+          bView.setAttribute("data-focus-key", `topic-view-${t.slug}`);
           bView.textContent = "View";
           bView.addEventListener("click", () => {
             document.getElementById("dlg-prev-title").textContent = t.filename;
@@ -3968,12 +4916,19 @@
           const bDel = document.createElement("button");
           bDel.type = "button";
           bDel.className = "danger small";
+          bDel.setAttribute("data-focus-key", `topic-del-${t.slug}`);
           bDel.textContent = "Delete";
-          bDel.addEventListener("click", async () => {
-            try {
-              await api("/api/memory/delete-topic", { topicSlug: t.slug });
-              await refreshState();
-            } catch (e) { showToast(e.message, true); }
+          bDel.addEventListener("click", () => {
+            openConfirmDialog({
+              title: "Delete Memory Topic",
+              message: `Permanently delete memory topic "topics/${t.filename}"? This removes the file from disk.`,
+              confirmLabel: "Delete Topic",
+              onConfirm: async () => {
+                await api("/api/memory/delete-topic", { topicSlug: t.slug });
+                showToast(`Deleted topic ${t.filename}`);
+                await refreshState();
+              }
+            });
           });
           btns.append(bView, bDel);
           row.append(info, btns);
@@ -3991,6 +4946,7 @@
           rEl.appendChild(p);
           return;
         }
+        const prefix = rEl.id || "repos";
         for (const r of repos) {
           const row = document.createElement("div");
           row.className = "lib-item row-between";
@@ -4005,13 +4961,19 @@
           const bUnbind = document.createElement("button");
           bUnbind.type = "button";
           bUnbind.className = "danger small";
+          bUnbind.setAttribute("data-focus-key", `${prefix}-unbind-${r.repo_id}`);
           bUnbind.textContent = "Unbind";
-          bUnbind.addEventListener("click", async () => {
-            try {
-              await api("/api/repos/unbind", { repoId: r.repo_id });
-              showToast(`Unbound repository ${r.name}`);
-              await refreshState();
-            } catch (e) { showToast(e.message, true); }
+          bUnbind.addEventListener("click", () => {
+            openConfirmDialog({
+              title: "Unbind Git Repository",
+              message: `Unbind repository "${r.name}" (${r.local_path}) from this project? Local Git files on disk will not be deleted.`,
+              confirmLabel: "Unbind Repo",
+              onConfirm: async () => {
+                await api("/api/repos/unbind", { repoId: r.repo_id });
+                showToast(`Unbound repository ${r.name}`);
+                await refreshState();
+              }
+            });
           });
           row.append(info, bUnbind);
           rEl.appendChild(row);
@@ -4222,11 +5184,36 @@
       }
 
       function renderSettings(cfg, routines, snapshots, diagnostics) {
-        const setIfIdle = (id, val) => {
+        const incomingSettingsBaseline = computeSettingsBaseline(cfg);
+        const settingsDirty = editorSync.settings.dirty;
+        if (!settingsDirty) {
+          editorSync.settings.baseline = incomingSettingsBaseline;
+          editorSync.settings.remoteChanged = false;
+        } else if (editorSync.settings.baseline !== null && incomingSettingsBaseline !== editorSync.settings.baseline) {
+          editorSync.settings.remoteChanged = true;
+        }
+        renderConflictBanner(
+          "banner-settings-conflict",
+          "Project settings",
+          editorSync.settings.dirty && editorSync.settings.remoteChanged,
+          () => {
+            editorSync.settings.dirty = false;
+            editorSync.settings.baseline = null;
+            editorSync.settings.remoteChanged = false;
+            if (state.config) {
+              renderSettings(state.config, state.routines || [], state.snapshots || [], state.diagnostics || null);
+            }
+          }
+        );
+
+        const setIfClean = (id, val) => {
+          if (settingsDirty) return;
           const el = document.getElementById(id);
-          if (el && document.activeElement !== el) el.value = val ?? "";
+          const next = String(val ?? "");
+          if (el && document.activeElement !== el && el.value !== next) el.value = next;
         };
-        const setSelectIfIdle = (id, val) => {
+        const setSelectIfClean = (id, val) => {
+          if (settingsDirty) return;
           const el = document.getElementById(id);
           if (!el || document.activeElement === el) return;
           const v = val || "inherit";
@@ -4236,30 +5223,34 @@
             opt.textContent = v;
             el.appendChild(opt);
           }
-          el.value = v;
+          if (el.value !== v) el.value = v;
+        };
+        const setCheckIfClean = (id, checked) => {
+          if (settingsDirty) return;
+          const el = document.getElementById(id);
+          if (el) el.checked = Boolean(checked);
         };
 
         // 1. General & Models
-        setIfIdle("set-name", cfg.name);
-        setIfIdle("set-goal", cfg.goal);
-        setSelectIfIdle("set-coordinator-model", cfg.models?.coordinatorModel || "inherit");
-        setSelectIfIdle("set-default-model", cfg.models?.defaultThreadModel || "inherit");
+        setIfClean("set-name", cfg.name);
+        setIfClean("set-goal", cfg.goal);
+        setSelectIfClean("set-coordinator-model", cfg.models?.coordinatorModel || "inherit");
+        setSelectIfClean("set-default-model", cfg.models?.defaultThreadModel || "inherit");
         const ro = cfg.models?.roleOverrides || {};
-        setSelectIfIdle("set-role-explorer", ro.explorer || "inherit");
-        setSelectIfIdle("set-role-implementer", ro.implementer || "inherit");
-        setSelectIfIdle("set-role-verifier", ro.verifier || "inherit");
-        setSelectIfIdle("set-role-pr-fixer", ro["pr-fixer"] || ro.pr_fixer || "inherit");
+        setSelectIfClean("set-role-explorer", ro.explorer || "inherit");
+        setSelectIfClean("set-role-implementer", ro.implementer || "inherit");
+        setSelectIfClean("set-role-verifier", ro.verifier || "inherit");
+        setSelectIfClean("set-role-pr-fixer", ro["pr-fixer"] || ro.pr_fixer || "inherit");
 
-        setIfIdle("set-max-threads", cfg.orchestration?.maxConcurrentThreads ?? 5);
-        setIfIdle("set-max-daily", cfg.orchestration?.maxNewThreadsPerDay ?? 200);
-        setIfIdle("set-idle-days", cfg.orchestration?.idleAutoResolveDays ?? 7);
-        setIfIdle("set-ws-mode", cfg.orchestration?.defaultWorkspaceMode || "share");
-        setIfIdle("set-exec-engine", cfg.orchestration?.executionEngine || "swarm");
-        setIfIdle("set-claim-ttl", cfg.orchestration?.dispatchClaimTtlSeconds ?? 600);
-        setIfIdle("set-match-ttl", cfg.orchestration?.dispatchMatchTtlSeconds ?? 300);
-        document.getElementById("set-require-approval").checked = cfg.orchestration?.requireApprovalBeforeSpawn !== false;
-        const autoMonEl = document.getElementById("set-auto-swarm-monitor");
-        if (autoMonEl) autoMonEl.checked = cfg.orchestration?.autoSpawnSwarmMonitor === true;
+        setIfClean("set-max-threads", cfg.orchestration?.maxConcurrentThreads ?? 5);
+        setIfClean("set-max-daily", cfg.orchestration?.maxNewThreadsPerDay ?? 200);
+        setIfClean("set-idle-days", cfg.orchestration?.idleAutoResolveDays ?? 7);
+        setIfClean("set-ws-mode", cfg.orchestration?.defaultWorkspaceMode || "share");
+        setIfClean("set-exec-engine", cfg.orchestration?.executionEngine || "swarm");
+        setIfClean("set-claim-ttl", cfg.orchestration?.dispatchClaimTtlSeconds ?? 600);
+        setIfClean("set-match-ttl", cfg.orchestration?.dispatchMatchTtlSeconds ?? 300);
+        setCheckIfClean("set-require-approval", cfg.orchestration?.requireApprovalBeforeSpawn !== false);
+        setCheckIfClean("set-auto-swarm-monitor", cfg.orchestration?.autoSpawnSwarmMonitor === true);
 
         const btnSetPause = document.getElementById("btn-set-pause-resume");
         if (btnSetPause) {
@@ -4280,30 +5271,35 @@
         }
 
         // 2. Memory & Contextual RAG
-        setIfIdle("set-instructions", cfg.instructions);
-        document.getElementById("inst-counter").textContent = `${(cfg.instructions || "").length.toLocaleString()} / 16,000`;
-        document.getElementById("set-acct-mem").checked = Boolean(cfg.memory?.useAccountMemory);
-        setIfIdle("set-max-mem-lines", cfg.memory?.maxIndexLines ?? 200);
-        setIfIdle("set-max-mem-chars", cfg.memory?.maxIndexChars ?? 16000);
-        setIfIdle("set-pin-threshold", cfg.memory?.autoPinLibraryTokenThreshold ?? 15000);
-        setIfIdle("set-emb-provider", cfg.memory?.embeddingProvider);
-        setIfIdle("set-cloud-model", cfg.memory?.cloudEmbeddingModel);
-        setIfIdle("set-header-mode", cfg.memory?.contextualHeaderMode || "structural_offline");
-        document.getElementById("set-paid-tier").checked = Boolean(cfg.memory?.cloudPaidTierConfirmed);
+        setIfClean("set-instructions", cfg.instructions);
+        const instCounterEl = document.getElementById("inst-counter");
+        if (instCounterEl && !settingsDirty) {
+          const instLen = (cfg.instructions || "").length;
+          instCounterEl.textContent = `${instLen.toLocaleString()} / 16,000`;
+          instCounterEl.className = `badge ${instLen > 16000 ? "err" : "ok"}`;
+        }
+        setCheckIfClean("set-acct-mem", Boolean(cfg.memory?.useAccountMemory));
+        setIfClean("set-max-mem-lines", cfg.memory?.maxIndexLines ?? 200);
+        setIfClean("set-max-mem-chars", cfg.memory?.maxIndexChars ?? 16000);
+        setIfClean("set-pin-threshold", cfg.memory?.autoPinLibraryTokenThreshold ?? 15000);
+        setIfClean("set-emb-provider", cfg.memory?.embeddingProvider);
+        setIfClean("set-cloud-model", cfg.memory?.cloudEmbeddingModel);
+        setIfClean("set-header-mode", cfg.memory?.contextualHeaderMode || "structural_offline");
+        setCheckIfClean("set-paid-tier", Boolean(cfg.memory?.cloudPaidTierConfirmed));
 
         // 3. Environment & Repositories
         renderRepositoriesList(document.getElementById("settings-repos-list"), state.repositories || []);
-        setIfIdle("set-sandbox-mode", cfg.environment?.sandboxMode || "inherit");
-        setIfIdle("set-network-policy", cfg.environment?.networkPolicy || "inherit");
-        setIfIdle("set-setup-cmd", cfg.environment?.setupCommand || "");
+        setIfClean("set-sandbox-mode", cfg.environment?.sandboxMode || "inherit");
+        setIfClean("set-network-policy", cfg.environment?.networkPolicy || "inherit");
+        setIfClean("set-setup-cmd", cfg.environment?.setupCommand || "");
         const envVarsText = Object.entries(cfg.environment?.envVars || {})
           .map(([k, v]) => `${k}=${v}`)
           .join("\n");
-        setIfIdle("set-env-vars", envVarsText);
+        setIfClean("set-env-vars", envVarsText);
         const secretRefsText = Array.isArray(cfg.environment?.secretRefs)
           ? cfg.environment.secretRefs.join(", ")
           : "";
-        setIfIdle("set-secret-refs", secretRefsText);
+        setIfClean("set-secret-refs", secretRefsText);
 
         // 4 & 5. Plugins, Connectors & Secret Ref Badges
         renderDiagnosticsSections(diagnostics);
@@ -4349,10 +5345,11 @@
           const bRun = document.createElement("button");
           bRun.type = "button";
           bRun.className = "small";
+          bRun.setAttribute("data-focus-key", `rt-run-${r.routine_id}`);
           bRun.textContent = "▶ Run Now";
           bRun.addEventListener("click", async () => {
             try {
-              await api("/api/routines/run-now", { routineId: r.routine_id });
+              await api("/api/routines/run-now", { routineId: r.routine_id }, { timeoutMs: 30000 });
               showToast(`Triggered ${r.name}`);
               await refreshState();
             } catch (e) { showToast(e.message, true); }
@@ -4360,6 +5357,7 @@
           const bToggle = document.createElement("button");
           bToggle.type = "button";
           bToggle.className = "small";
+          bToggle.setAttribute("data-focus-key", `rt-toggle-${r.routine_id}`);
           bToggle.textContent = r.enabled ? "Disable" : "Enable";
           bToggle.addEventListener("click", async () => {
             try {
@@ -4379,6 +5377,7 @@
           const bEdit = document.createElement("button");
           bEdit.type = "button";
           bEdit.className = "small";
+          bEdit.setAttribute("data-focus-key", `rt-edit-${r.routine_id}`);
           bEdit.textContent = "Edit";
           bEdit.addEventListener("click", () => {
             document.getElementById("dlg-rt-title").textContent = "Edit Scheduled Cron Routine";
@@ -4394,12 +5393,19 @@
           const bDel = document.createElement("button");
           bDel.type = "button";
           bDel.className = "danger small";
+          bDel.setAttribute("data-focus-key", `rt-del-${r.routine_id}`);
           bDel.textContent = "Delete";
-          bDel.addEventListener("click", async () => {
-            try {
-              await api("/api/routines/delete", { routineId: r.routine_id });
-              await refreshState();
-            } catch (e) { showToast(e.message, true); }
+          bDel.addEventListener("click", () => {
+            openConfirmDialog({
+              title: "Delete Scheduled Routine",
+              message: `Permanently delete routine "${r.name}" (${r.cron_expr})? It will no longer run on schedule.`,
+              confirmLabel: "Delete Routine",
+              onConfirm: async () => {
+                await api("/api/routines/delete", { routineId: r.routine_id });
+                showToast(`Deleted routine ${r.name}`);
+                await refreshState();
+              }
+            });
           });
           btns.append(bRun, bToggle, bEdit, bDel);
           div.append(txt, btns);
@@ -4408,7 +5414,11 @@
 
         // 6. Sharing, RBAC & Point-in-Time Snapshots
         const rawVis = cfg.sharing?.visibility || "private";
-        setIfIdle("set-visibility", rawVis === "team" || rawVis === "public" ? "organization" : rawVis);
+        const visEl = document.getElementById("set-visibility");
+        const nextVis = rawVis === "team" || rawVis === "public" ? "organization" : rawVis;
+        if (visEl && document.activeElement !== visEl && visEl.value !== nextVis) {
+          visEl.value = nextVis;
+        }
         const mList = document.getElementById("members-list");
         mList.replaceChildren();
         const roleLabels = { editor: "Can edit", viewer: "Can view", owner: "Owner" };
@@ -4425,15 +5435,23 @@
             const bRem = document.createElement("button");
             bRem.type = "button";
             bRem.className = "danger small";
+            bRem.setAttribute("data-focus-key", `mem-rem-${mem.principal}`);
             bRem.textContent = "Remove";
-            bRem.addEventListener("click", async () => {
-              const nextMembers = members.filter((_, i) => i !== idx);
-              try {
-                await api("/api/settings/update", {
-                  sharing: { ...(cfg.sharing || {}), members: nextMembers }
-                });
-                await refreshState();
-              } catch (e) { showToast(e.message, true); }
+            bRem.addEventListener("click", () => {
+              openConfirmDialog({
+                title: "Remove Project Member",
+                message: `Remove "${mem.principal}" from this project's access list?`,
+                confirmLabel: "Remove Member",
+                onConfirm: async () => {
+                  const latestMembers = Array.isArray(state.config?.sharing?.members) ? state.config.sharing.members : members;
+                  const nextMembers = latestMembers.filter((m) => m.principal !== mem.principal);
+                  await api("/api/settings/update", {
+                    sharing: { ...(state.config?.sharing || cfg.sharing || {}), members: nextMembers }
+                  });
+                  showToast(`Removed member ${mem.principal}`);
+                  await refreshState();
+                }
+              });
             });
             row.appendChild(bRem);
           }
@@ -4482,6 +5500,7 @@
           const bPrev = document.createElement("button");
           bPrev.type = "button";
           bPrev.className = "small";
+          bPrev.setAttribute("data-focus-key", `snap-prev-${s.snapshot_id}`);
           bPrev.textContent = "Preview";
           bPrev.addEventListener("click", async () => {
             try {
@@ -4502,6 +5521,7 @@
           const bUpd = document.createElement("button");
           bUpd.type = "button";
           bUpd.className = "small";
+          bUpd.setAttribute("data-focus-key", `snap-upd-${s.snapshot_id}`);
           bUpd.textContent = "↻ Update Cutoff";
           bUpd.addEventListener("click", async () => {
             try {
@@ -4514,12 +5534,19 @@
           const bRev = document.createElement("button");
           bRev.type = "button";
           bRev.className = "danger small";
+          bRev.setAttribute("data-focus-key", `snap-rev-${s.snapshot_id}`);
           bRev.textContent = "Revoke";
-          bRev.addEventListener("click", async () => {
-            try {
-              await api("/api/snapshots/revoke", { snapshotId: s.snapshot_id });
-              await refreshState();
-            } catch (e) { showToast(e.message, true); }
+          bRev.addEventListener("click", () => {
+            openConfirmDialog({
+              title: "Revoke Chat Snapshot",
+              message: `Permanently revoke snapshot "${s.title}"? This removes it from the project and activity feed.`,
+              confirmLabel: "Revoke Snapshot",
+              onConfirm: async () => {
+                await api("/api/snapshots/revoke", { snapshotId: s.snapshot_id });
+                showToast(`Revoked snapshot "${s.title}"`);
+                await refreshState();
+              }
+            });
           });
 
           btns.append(bPrev, bUpd, bRev);
@@ -4589,44 +5616,80 @@
       onId("btn-td-wt-status", "click", async () => {
         const tid = document.getElementById("steer-thread-id")?.value;
         if (!tid) return;
+        clearDialogAlert("dlg-thread-detail");
         try {
-          const res = await api("/api/worktrees/action", { action: "status", threadId: tid });
+          const res = await api("/api/worktrees/action", { action: "status", threadId: tid }, { timeoutMs: 30000 });
           const wtListEl = document.getElementById("td-worktree-list");
-          if (wtListEl) {
-            const entries =
-              res.worktrees && typeof res.worktrees === "object"
-                ? Object.values(res.worktrees).filter((e) => e && e.worktreePath)
-                : [];
-            if (entries.length > 0) {
-              wtListEl.textContent = entries
-                .map((e) => `${e.repoName || e.repoId}: ${e.worktreePath} (${e.branchName || ""})`)
-                .join("\n");
-            } else {
-              wtListEl.textContent = `${res.exists ? "Active" : "Missing"}: ${res.worktreePath} (${res.branchName || ""})`;
-            }
+          const wtStatusEl = document.getElementById("td-wt-status");
+          const entries =
+            res.worktrees && typeof res.worktrees === "object"
+              ? Object.values(res.worktrees).filter((e) => e && e.worktreePath)
+              : [];
+          const listText = entries.length > 0
+            ? entries.map((e) => `${e.repoName || e.repoId}: ${e.worktreePath} (${e.branchName || ""})`).join("\n")
+            : `${res.exists ? "Active" : "Missing"}: ${res.worktreePath || "(none)"} (${res.branchName || ""})`;
+          const statusSummary = `Checked ${new Date().toLocaleTimeString()}: ${res.exists ? "Worktree exists on disk" : "Worktree not materialized on disk"}${res.dirty ? " (uncommitted changes)" : ""}`;
+          worktreeInspectedStatus.set(tid, statusSummary);
+          if (wtListEl) wtListEl.textContent = listText;
+          if (wtStatusEl) {
+            wtStatusEl.textContent = statusSummary;
+            wtStatusEl.hidden = false;
           }
-          showToast(res.exists ? "Worktree exists on disk" : "Worktree not materialized on disk");
-        } catch (err) { showToast(err.message, true); }
+          setDialogAlert(
+            "dlg-thread-detail",
+            res.exists ? "Worktree exists on disk." : "Worktree not materialized on disk.",
+            res.exists ? "ok" : "info"
+          );
+        } catch (err) {
+          setDialogAlert("dlg-thread-detail", err.message || String(err), "error");
+        }
       });
 
-      onId("btn-td-wt-cleanup", "click", async () => {
+      onId("btn-td-wt-cleanup", "click", () => {
         const tid = document.getElementById("steer-thread-id")?.value;
         if (!tid) return;
-        try {
-          await api("/api/worktrees/action", { action: "cleanup", threadId: tid });
-          showToast("Worktree cleaned up");
-          await refreshState();
-          const updated = (state.threads || []).find((x) => x.thread_id === tid);
-          if (updated) openThreadDetail(updated);
-        } catch (err) { showToast(err.message, true); }
+        const thread = (state.threads || []).find((x) => x.thread_id === tid);
+        const label = thread?.title || tid;
+        openConfirmDialog({
+          title: "Clean Up Git Worktree",
+          message: `Remove the managed Git worktree for "${label}"? Any uncommitted changes inside that worktree directory will be discarded.`,
+          confirmLabel: "Clean Up Worktree",
+          onConfirm: async () => {
+            await api("/api/worktrees/action", { action: "cleanup", threadId: tid }, { timeoutMs: 30000 });
+            worktreeInspectedStatus.delete(tid);
+            await refreshState();
+            const updated = (state.threads || []).find((x) => x.thread_id === tid);
+            if (updated) populateThreadDetailModal(updated, { isLiveRefresh: false });
+            const detailDlg = document.getElementById("dlg-thread-detail");
+            if (detailDlg && detailDlg.open) {
+              setDialogAlert(detailDlg, "Worktree cleaned up.", "ok");
+            } else {
+              showToast("Worktree cleaned up");
+            }
+          }
+        });
       });
 
       onId("btn-archive-project", "click", async () => {
         if (!state.config) return;
         const next = state.config.status === "archived" ? "active" : "archived";
+        if (next === "archived") {
+          const projName = state.config.name || state.config.projectId || "this project";
+          openConfirmDialog({
+            title: "Archive Project",
+            message: `Archive project "${projName}"? Background workers, scheduled routines, and PR watchers will be halted until unarchived.`,
+            confirmLabel: "Archive Project",
+            onConfirm: async () => {
+              await api("/api/projects/lifecycle", { status: "archived" });
+              showToast("Project archived");
+              await refreshState();
+            }
+          });
+          return;
+        }
         try {
-          await api("/api/projects/lifecycle", { status: next });
-          showToast(next === "archived" ? "Project archived" : "Project unarchived");
+          await api("/api/projects/lifecycle", { status: "active" });
+          showToast("Project unarchived");
           await refreshState();
         } catch (err) { showToast(err.message, true); }
       });
@@ -4756,8 +5819,8 @@
 
       onId("steer-input", "keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
-          e.preventDefault();
           if (e.isComposing || e.keyCode === 229) return;
+          e.preventDefault();
           executeFormSubmission(document.getElementById("form-steer-thread"));
         }
       });
@@ -4936,14 +5999,18 @@
             for (let i = 0; i < bytes.byteLength; i += 8192) {
               binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
             }
-            await api("/api/library/upload", {
-              filename: relName || file.name,
-              relativePath: relName || undefined,
-              base64Content: btoa(binary),
-              category: "input",
-              sourceType: "upload",
-              allowLargeLocal
-            });
+            await api(
+              "/api/library/upload",
+              {
+                filename: relName || file.name,
+                relativePath: relName || undefined,
+                base64Content: btoa(binary),
+                category: "input",
+                sourceType: "upload",
+                allowLargeLocal
+              },
+              { timeoutMs: 120000 }
+            );
             showToast(`Ingested ${relName || file.name}`);
           } catch (err) {
             showToast(err.message, true);
@@ -4955,12 +6022,16 @@
       registerFormHandler("form-ingest-path", async () => {
         const sourcePath = document.getElementById("lib-local-path").value.trim();
         const allowLargeLocal = Boolean(document.getElementById("chk-allow-large-local")?.checked);
-        await api("/api/library/upload", {
-          sourcePath,
-          category: "input",
-          sourceType: "local_file",
-          allowLargeLocal
-        });
+        await api(
+          "/api/library/upload",
+          {
+            sourcePath,
+            category: "input",
+            sourceType: "local_file",
+            allowLargeLocal
+          },
+          { timeoutMs: 120000 }
+        );
         document.getElementById("lib-local-path").value = "";
         showToast("Ingested local file into Project Library");
         await refreshState();
@@ -4970,7 +6041,7 @@
 
       async function triggerLibraryReindex() {
         try {
-          await api("/api/library/reindex", {});
+          await api("/api/library/reindex", {}, { timeoutMs: 120000 });
           showToast("Background re-indexing started");
           await refreshState();
         } catch (err) { showToast(err.message, true); }
@@ -5050,7 +6121,16 @@
       });
 
       onId("mem-instructions-editor", "input", (e) => {
+        editorSync.memInstructions.dirty = true;
         updateMemInstructionsHints(e.target.value);
+      });
+
+      onId("mem-index-editor", "input", () => {
+        editorSync.memIndex.dirty = true;
+      });
+
+      onId("acct-mem-editor", "input", () => {
+        editorSync.acctMem.dirty = true;
       });
 
       onId("mem-toggle-acct-mem", "change", async (e) => {
@@ -5072,7 +6152,12 @@
 
       onId("btn-save-mem-instructions", "click", async () => {
         try {
-          await api("/api/settings/update", { instructions: document.getElementById("mem-instructions-editor").value });
+          const val = document.getElementById("mem-instructions-editor").value;
+          await api("/api/settings/update", { instructions: val });
+          editorSync.memInstructions.dirty = false;
+          editorSync.memInstructions.baseline = val;
+          editorSync.memInstructions.remoteChanged = false;
+          renderConflictBanner("banner-mem-inst-conflict", "Standing Instructions", false, () => {});
           showToast("Standing instructions saved");
           await refreshState();
         } catch (err) { showToast(err.message, true); }
@@ -5090,7 +6175,12 @@
 
       onId("btn-save-mem-index", "click", async () => {
         try {
-          await api("/api/memory/save-index", { content: document.getElementById("mem-index-editor").value });
+          const val = document.getElementById("mem-index-editor").value;
+          await api("/api/memory/save-index", { content: val });
+          editorSync.memIndex.dirty = false;
+          editorSync.memIndex.baseline = val;
+          editorSync.memIndex.remoteChanged = false;
+          renderConflictBanner("banner-mem-index-conflict", "MEMORY.md", false, () => {});
           showToast("MEMORY.md saved");
           await refreshState();
         } catch (err) { showToast(err.message, true); }
@@ -5098,7 +6188,12 @@
 
       onId("btn-save-acct-mem", "click", async () => {
         try {
-          await api("/api/memory/save-account", { content: document.getElementById("acct-mem-editor").value });
+          const val = document.getElementById("acct-mem-editor").value;
+          await api("/api/memory/save-account", { content: val });
+          editorSync.acctMem.dirty = false;
+          editorSync.acctMem.baseline = val;
+          editorSync.acctMem.remoteChanged = false;
+          renderConflictBanner("banner-acct-mem-conflict", "ACCOUNT_MEMORY.md", false, () => {});
           showToast("ACCOUNT_MEMORY.md saved");
           await refreshState();
         } catch (err) { showToast(err.message, true); }
@@ -5148,11 +6243,23 @@
 
       onId("btn-sync-prs", "click", async () => {
         try {
-          await api("/api/prs/sync", { triggerAutoFix: false });
+          await api("/api/prs/sync", { triggerAutoFix: false }, { timeoutMs: 30000 });
           showToast("Synced PRs via gh");
           await refreshState();
         } catch (err) { showToast(err.message, true); }
       });
+
+      const settingsFormEl = document.getElementById("form-settings");
+      if (settingsFormEl) {
+        const markSettingsDirty = (e) => {
+          const target = e.target;
+          if (!target || target.id === "chk-show-archived") return;
+          if (target.tagName !== "INPUT" && target.tagName !== "TEXTAREA" && target.tagName !== "SELECT") return;
+          editorSync.settings.dirty = true;
+        };
+        settingsFormEl.addEventListener("input", markSettingsDirty);
+        settingsFormEl.addEventListener("change", markSettingsDirty);
+      }
 
       onId("set-instructions", "input", (e) => {
         const len = e.target.value.length;
@@ -5247,6 +6354,10 @@
             secretRefs
           }
         });
+        editorSync.settings.dirty = false;
+        editorSync.settings.baseline = null;
+        editorSync.settings.remoteChanged = false;
+        renderConflictBanner("banner-settings-conflict", "Project settings", false, () => {});
         showToast("Settings saved");
         await refreshState();
       });
