@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="text-scale" content="scale">
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="no-referrer">
   <title>AGY Project Hub</title>
@@ -13,63 +14,74 @@
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <h1 class="visually-hidden">Project Hub</h1>
-      <select id="project-switcher" name="activeProject" aria-label="Active project" style="max-width:min(230px,50vw);font-weight:600;text-overflow:ellipsis"><option value="">Loading projects…</option></select>
-      <button type="button" id="btn-star" class="small" aria-label="Star or unstar project" title="Pin to top of project list">★</button>
+      <h1 class="sr-only">Project Hub</h1>
+      <select id="project-switcher" name="activeProject" class="font-semibold min-w-0" aria-label="Active project"><option value="">Loading projects…</option></select>
+      <button type="button" id="btn-star" class="small icon-btn" aria-pressed="false" aria-label="Star project" title="Pin to top of project list"><span aria-hidden="true">★</span></button>
       <span id="status-badge" class="badge">No Project</span>
     </div>
     <div class="topbar-right">
-      <span id="swarm-status-pill" class="badge" role="button" tabindex="0" style="cursor:pointer" title="Click to open Swarm Board" hidden>Swarm: 0 working</span>
-      <button type="button" id="btn-open-swarm-board" class="small" disabled title="Open live Swarm Board and roster">Swarm Board</button>
-      <button type="button" id="btn-open-coordinator" class="small" disabled>Open Chat</button>
-      <button type="button" id="btn-new-project" class="primary small">+ New</button>
+      <div class="topbar-secondary-inline cluster-sm">
+        <button type="button" id="swarm-status-pill" class="badge swarm-pill-btn" aria-label="Open Swarm Board" title="Click to open Swarm Board" hidden>Swarm: 0 working</button>
+        <button type="button" id="btn-open-coordinator" class="small" disabled>Open Chat</button>
+        <button type="button" id="btn-new-project" class="primary small"><span aria-hidden="true">+</span> New</button>
+      </div>
+      <button type="button" id="btn-topbar-more" class="topbar-overflow-trigger icon-btn small" popovertarget="topbar-overflow-menu" aria-label="More project actions"><span aria-hidden="true">⋯</span></button>
+      <div id="topbar-overflow-menu" class="topbar-overflow-menu stack-xs" popover="auto">
+        <button type="button" id="btn-overflow-new-project" class="w-full">New Project</button>
+        <button type="button" id="btn-overflow-open-chat" class="w-full">Open Chat</button>
+        <button type="button" id="btn-overflow-refresh" class="w-full">Refresh</button>
+        <button type="button" id="btn-overflow-swarm" class="w-full">Swarm Board</button>
+      </div>
     </div>
   </header>
 
   <main class="tabs-root">
     <div class="tablist" id="main-tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Project Hub Views">
-      <button type="button" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" focusgroupstart>Overview</button>
-      <button type="button" role="tab" id="tab-threads" aria-selected="false" aria-controls="panel-threads">Threads <span id="cnt-threads" class="muted"></span></button>
-      <button type="button" role="tab" id="tab-library" aria-selected="false" aria-controls="panel-library">Library <span id="cnt-library" class="muted"></span></button>
-      <button type="button" role="tab" id="tab-memory" aria-selected="false" aria-controls="panel-memory">Memory</button>
-      <button type="button" role="tab" id="tab-prs" aria-selected="false" aria-controls="panel-prs">Pull Requests <span id="cnt-prs" class="muted"></span></button>
-      <button type="button" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings">Settings</button>
+      <button type="button" role="tab" id="tab-overview" aria-selected="true" focusgroupstart>Overview</button>
+      <button type="button" role="tab" id="tab-threads" aria-selected="false">Threads <span id="cnt-threads" class="muted"></span></button>
+      <button type="button" role="tab" id="tab-library" aria-selected="false">Library <span id="cnt-library" class="muted"></span></button>
+      <button type="button" role="tab" id="tab-memory" aria-selected="false">Memory</button>
+      <button type="button" role="tab" id="tab-prs" aria-selected="false">Pull Requests <span id="cnt-prs" class="muted"></span></button>
+      <button type="button" role="tab" id="tab-settings" aria-selected="false">Settings</button>
     </div>
 
     <div class="panels-grid">
       <!-- 1. OVERVIEW -->
-      <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" tabindex="0">
+      <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview">
         <div class="panel-inner" id="overview-content">
-          <div id="overview-welcome-card"></div>
+          <section id="initial-loading" class="card initial-loading-card" aria-busy="true">
+            <p class="text-muted text-sm m-0">Loading Project Hub…</p>
+          </section>
+          <div id="overview-welcome-card" hidden></div>
           <div id="overview-dashboard" hidden>
             <div id="overview-banners"></div>
             <div class="card">
               <div class="card-header">
-                <div style="min-width:0">
-                  <h2 class="card-title" id="ov-project-name" style="font-size:15px">Project</h2>
-                  <div id="ov-ws-path" class="muted mono" style="margin-top:2px;overflow-wrap:anywhere"></div>
+                <div class="min-w-0">
+                  <h2 class="card-title" id="ov-project-name">Project</h2>
+                  <div id="ov-ws-path" class="muted mono mt-xs break-anywhere"></div>
                 </div>
-                <div style="display:flex;gap:6px;flex-shrink:0">
+                <div class="cluster-sm cluster-nowrap">
                   <button type="button" id="btn-pause-resume" class="small">Pause</button>
                   <button type="button" id="btn-rollover-coordinator" class="small" disabled title="Archive current Coordinator chat and start a fresh session">New Session</button>
                 </div>
               </div>
-              <form id="form-inline-goal" action="#" method="post" aria-labelledby="ov-goal-label">
-                <label for="ov-goal-input" id="ov-goal-label" class="muted" style="font-size:11.5px;font-weight:600;display:block;margin-bottom:4px">Goal</label>
-                <div style="display:flex;gap:8px;align-items:center">
-                  <input type="text" id="ov-goal-input" name="goal" placeholder="Add a 1-sentence goal to keep every task aligned..." style="flex:1;min-width:0">
+              <form id="form-inline-goal" action="#" method="post" aria-labelledby="ov-goal-label" class="stack-xs">
+                <label for="ov-goal-input" id="ov-goal-label" class="muted text-xs font-semibold">Goal</label>
+                <div class="cluster">
+                  <input type="text" id="ov-goal-input" name="goal" class="flex-1 min-w-0" placeholder="Add a 1-sentence goal to keep every task aligned...">
                   <button type="submit" id="btn-save-inline-goal" class="primary small" hidden>Save</button>
                 </div>
               </form>
             </div>
-            <div id="overview-context-grid" class="context-grid" role="group" aria-label="Project context summary" style="margin-top:10px"></div>
-            <section class="accordion" id="overview-buckets-accordion" aria-labelledby="overview-buckets-heading" style="margin-top:12px">
-              <div id="overview-buckets-header" class="row-between" style="margin-bottom:8px">
+            <div id="overview-context-grid" class="context-grid mt-md" role="group" aria-label="Project context summary"></div>
+            <section class="accordion mt-md" id="overview-buckets-accordion" aria-labelledby="overview-buckets-heading">
+              <div id="overview-buckets-header" class="row-between mb-sm">
                 <h2 id="overview-buckets-heading" class="card-title">Tasks &amp; Workstreams</h2>
-                <button type="button" id="btn-ov-new-task" class="small">+ New Task</button>
+                <button type="button" id="btn-ov-new-task" class="small"><span aria-hidden="true">+</span> New Task</button>
               </div>
             </section>
-            <div id="overview-completed-coordinators" style="margin-top:12px"></div>
+            <div id="overview-completed-coordinators" class="mt-md"></div>
           </div>
         </div>
       </div>
@@ -77,10 +89,11 @@
       <!-- 2. THREADS -->
       <div role="tabpanel" id="panel-threads" aria-labelledby="tab-threads" hidden="until-found">
         <div class="panel-inner">
-          <div class="row-between">
+          <h2 class="sr-only">Worker Threads</h2>
+          <div class="row-between cluster">
             <search aria-label="Filter worker threads">
-              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                <div style="display:flex;gap:4px;align-items:center">
+              <div class="cluster">
+                <div class="cluster-sm">
                   <label for="filter-bucket" class="muted">Bucket:</label>
                   <select id="filter-bucket" name="bucket">
                     <option value="all">All Active</option>
@@ -94,13 +107,13 @@
                     <option value="resolved">Resolved</option>
                   </select>
                 </div>
-                <div style="display:flex;gap:4px;align-items:center">
+                <div class="cluster-sm">
                   <label for="filter-repo" class="muted">Repo:</label>
                   <select id="filter-repo" name="repo">
                     <option value="all">All Repos</option>
                   </select>
                 </div>
-                <div style="display:flex;gap:4px;align-items:center">
+                <div class="cluster-sm">
                   <label for="filter-role" class="muted">Role:</label>
                   <select id="filter-role" name="role">
                     <option value="all">All Roles</option>
@@ -110,7 +123,7 @@
                     <option value="pr-fixer">pr-fixer</option>
                   </select>
                 </div>
-                <div style="display:flex;gap:4px;align-items:center">
+                <div class="cluster-sm">
                   <label for="filter-mode" class="muted">Mode:</label>
                   <select id="filter-mode" name="mode">
                     <option value="all">All Modes</option>
@@ -122,12 +135,12 @@
                 </div>
               </div>
             </search>
-            <div style="display:flex;gap:6px">
-              <button type="button" id="btn-start-all" class="small">▶▶ Start All Suggested</button>
-              <button type="button" id="btn-propose-thread" class="primary small">+ Propose Thread</button>
+            <div class="cluster-sm">
+              <button type="button" id="btn-start-all" class="small"><span aria-hidden="true">▶▶</span> Start All Suggested</button>
+              <button type="button" id="btn-propose-thread" class="primary small"><span aria-hidden="true">+</span> Propose Thread</button>
             </div>
           </div>
-          <div id="threads-list"></div>
+          <ul id="threads-list" class="list-reset stack-sm"></ul>
         </div>
       </div>
 
@@ -139,22 +152,28 @@
               <h2 class="card-title">Project Library &amp; Contextual Hybrid RAG</h2>
               <span id="lib-mode-badge" class="badge">Pinned</span>
             </div>
-            <p class="muted" id="lib-stats-line" style="margin-top:0"></p>
-            <div class="field" style="margin-top:6px">
+            <p class="muted m-0" id="lib-stats-line"></p>
+            <div class="field mt-sm">
               <label for="lib-token-progress" id="lib-progress-label">Inline Pinning Budget</label>
               <progress id="lib-token-progress" max="15000" value="0"></progress>
             </div>
-            <div id="upload-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload file or folder to Project Library">
-              Drop files or folders here, or click to ingest into <code>.agy-project/library/inputs/</code> (30 MB default / 45 MB large upload; PDF &le;100p visual+text, 101&ndash;1000p text-only)
-              <input type="file" id="file-input" name="libraryFiles" hidden multiple>
+            <div id="upload-dropzone" class="dropzone">
+              <button type="button" id="btn-upload-pick" class="dropzone-trigger">
+                Drop files or folders here, or click to ingest into <code>.agy-project/library/inputs/</code> (30 MB default / 45 MB large upload; PDF &le;100p visual+text, 101&ndash;1000p text-only)
+              </button>
+              <input type="file" id="file-input" name="libraryFiles" class="sr-only" tabindex="-1" aria-hidden="true" multiple>
             </div>
-            <div class="checkbox-row" style="margin-top:8px;margin-bottom:4px">
+            <div id="upload-progress-wrap" class="upload-progress-wrap stack-xs mt-sm" hidden>
+              <progress id="upload-progress-bar" class="upload-progress-bar w-full" max="100" value="0"></progress>
+              <span id="upload-progress-text" class="text-xs text-muted"></span>
+            </div>
+            <div class="checkbox-row mt-sm mb-xs">
               <input type="checkbox" id="chk-allow-large-local" name="allowLargeLocal">
               <label for="chk-allow-large-local" class="muted">Allow large upload / local file ingest (up to 45 MB upload / 200 MB local path)</label>
             </div>
-            <form id="form-ingest-path" action="#" method="post" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px">
+            <form id="form-ingest-path" action="#" method="post" class="cluster-sm mt-sm">
               <label for="lib-local-path" class="muted">Local Path:</label>
-              <input type="text" id="lib-local-path" name="sourcePath" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/absolute/path/to/local/file.pdf" style="flex:1;min-width:200px">
+              <input type="text" id="lib-local-path" name="sourcePath" class="flex-grow-min min-w-0" required aria-invalid="false" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/absolute/path/to/local/file.pdf">
               <button type="submit" id="btn-ingest-path" class="small">Ingest Path</button>
             </form>
           </div>
@@ -165,19 +184,19 @@
               <button type="button" id="btn-reindex" class="small">Re-index Library</button>
             </div>
             <search>
-              <form id="form-rag-search" action="#" method="get" aria-labelledby="rag-search-heading" style="display:flex;gap:6px;align-items:center">
+              <form id="form-rag-search" action="#" method="get" aria-labelledby="rag-search-heading" class="cluster-sm">
                 <label for="rag-query" class="muted">Query:</label>
-                <input type="search" id="rag-query" name="query" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="Search specs, docs, symbols, or thread deliverables..." style="flex:1">
+                <input type="search" id="rag-query" name="query" class="flex-1 min-w-0" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="Search specs, docs, symbols, or thread deliverables...">
                 <button type="submit" id="btn-rag-search" class="primary">Search</button>
               </form>
             </search>
-            <div id="rag-results" style="margin-top:10px"></div>
+            <ul id="rag-results" class="list-reset stack-sm mt-md"></ul>
           </div>
 
           <div class="card">
             <div class="card-header">
               <h3 class="card-title">Ingested Assets (Inputs &amp; Thread Outputs)</h3>
-              <div style="display:flex;gap:6px;align-items:center">
+              <div class="cluster-sm">
                 <label for="filter-lib-category" class="muted">Category:</label>
                 <select id="filter-lib-category" name="libCategory">
                   <option value="all">All</option>
@@ -186,7 +205,7 @@
                 </select>
               </div>
             </div>
-            <div id="library-items-list"></div>
+            <ul id="library-items-list" class="list-reset stack-sm"></ul>
           </div>
         </div>
       </div>
@@ -200,9 +219,9 @@
               <span id="mem-inst-counter" class="badge">0 / 16,000</span>
             </div>
             <div id="banner-mem-inst-conflict" class="conflict-banner" role="status" hidden></div>
-            <textarea id="mem-instructions-editor" name="memInstructions" rows="4" placeholder="Always run unit tests before opening a PR..."></textarea>
-            <div id="mem-inst-lint-hint" class="muted" style="margin-top:4px;font-size:11.5px"></div>
-            <div class="row-between" style="margin-top:8px">
+            <textarea id="mem-instructions-editor" name="memInstructions" rows="4" aria-describedby="mem-inst-lint-hint" placeholder="Always run unit tests before opening a PR..."></textarea>
+            <div id="mem-inst-lint-hint" class="muted text-xs mt-xs"></div>
+            <div class="row-between mt-sm">
               <span class="muted">Injected at Tier 1 into Coordinator &amp; every Worker Thread turn.</span>
               <button type="button" id="btn-save-mem-instructions" class="primary small">Save Instructions</button>
             </div>
@@ -215,9 +234,9 @@
             </div>
             <div id="banner-mem-index-conflict" class="conflict-banner" role="status" hidden></div>
             <textarea id="mem-index-editor" name="memoryIndex" rows="9"></textarea>
-            <div class="row-between" style="margin-top:8px">
+            <div class="row-between mt-sm">
               <span class="muted">Injected into Coordinator &amp; Worker Threads on startup and refreshed when SHA-256 changes.</span>
-              <div style="display:flex;gap:6px">
+              <div class="cluster-sm">
                 <button type="button" id="btn-consolidate-mem" class="small">Consolidate &amp; Deduplicate</button>
                 <button type="button" id="btn-save-mem-index" class="primary small">Save MEMORY.md</button>
               </div>
@@ -227,9 +246,9 @@
           <div class="card">
             <div class="card-header">
               <h3 class="card-title">Topic Files (<code>.agy-project/memory/topics/*.md</code>)</h3>
-              <button type="button" id="btn-new-topic" class="primary small">+ Upsert Topic</button>
+              <button type="button" id="btn-new-topic" class="primary small"><span aria-hidden="true">+</span> Upsert Topic</button>
             </div>
-            <div id="memory-topics-list"></div>
+            <ul id="memory-topics-list" class="list-reset stack-sm"></ul>
           </div>
 
           <div class="card">
@@ -239,12 +258,12 @@
             </div>
             <div id="banner-acct-mem-conflict" class="conflict-banner" role="status" hidden></div>
             <textarea id="acct-mem-editor" name="accountMemory" rows="5"></textarea>
-            <div class="checkbox-row" style="margin-top:8px;margin-bottom:0">
+            <div class="checkbox-row m-0 mt-sm">
               <input type="checkbox" id="mem-toggle-acct-mem" name="memUseAccountMemory">
               <label for="mem-toggle-acct-mem">Use Account Memory in this project</label>
             </div>
-            <div class="row-between" style="margin-top:8px">
-              <span class="muted">Shared personal preferences across projects only when enabled in Settings &gt; Memory &amp; Contextual RAG.</span>
+            <div class="row-between mt-sm">
+              <span class="muted">Shared personal preferences across projects only when enabled above (off by default for strict isolation).</span>
               <button type="button" id="btn-save-acct-mem" class="primary small">Save Account Memory</button>
             </div>
           </div>
@@ -254,349 +273,298 @@
       <!-- 5. PULL REQUESTS -->
       <div role="tabpanel" id="panel-prs" aria-labelledby="tab-prs" hidden="until-found">
         <div class="panel-inner">
-          <div class="row-between">
-            <strong>Multi-Repo PR Tracker &amp; 60s CI Auto-Fix Watcher</strong>
-            <div style="display:flex;gap:6px">
-              <button type="button" id="btn-bind-repo" class="small">+ Bind Repo</button>
-              <button type="button" id="btn-sync-prs" class="primary small">↻ Sync via gh</button>
+          <div class="row-between cluster">
+            <h2 class="card-title m-0">Multi-Repo PR Tracker &amp; 60s CI Auto-Fix Watcher</h2>
+            <div class="cluster-sm">
+              <button type="button" id="btn-bind-repo" class="small"><span aria-hidden="true">+</span> Bind Repo</button>
+              <button type="button" id="btn-sync-prs" class="primary small"><span aria-hidden="true">↻</span> Sync via gh</button>
             </div>
           </div>
-          <div id="repos-list"></div>
-          <div id="prs-list"></div>
+          <ul id="repos-list" class="list-reset stack-sm"></ul>
+          <ul id="prs-list" class="list-reset stack-sm"></ul>
         </div>
       </div>
 
       <!-- 6. SETTINGS -->
       <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden="until-found">
         <div class="panel-inner">
-          <form id="form-settings" action="#" method="post" aria-labelledby="settings-general-heading" style="display:flex;flex-direction:column;gap:12px">
+          <form id="form-settings" action="#" method="post" aria-label="Project Settings" class="stack">
             <div id="banner-settings-conflict" class="conflict-banner" role="status" hidden></div>
-            <!-- 6.1 General & Models -->
-            <div class="card">
-              <div class="card-header">
-                <h3 class="card-title" id="settings-general-heading">1. General &amp; Models</h3>
-                <div style="display:flex;gap:6px">
+
+            <!-- 6.1 General & Lifecycle -->
+            <details class="card settings-section" open>
+              <summary class="settings-section-summary">
+                <h2 class="card-title m-0" id="settings-general-heading">1. General &amp; Lifecycle</h2>
+              </summary>
+              <fieldset class="stack-sm mt-sm p-0">
+                <legend class="sr-only">General &amp; Lifecycle</legend>
+                <div class="cluster-end">
                   <button type="button" id="btn-set-pause-resume" class="small">Pause Project</button>
                   <button type="button" id="btn-archive-project" class="danger small">Archive Project</button>
                 </div>
-              </div>
-              <div class="field">
-                <label for="set-name">Project Name <span aria-hidden="true">*</span></label>
-                <input type="text" id="set-name" name="name" required>
-              </div>
-              <div class="field">
-                <label for="set-goal">North Star Goal (1-line summary)</label>
-                <input type="text" id="set-goal" name="goal">
-              </div>
-              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
                 <div class="field">
-                  <label for="set-coordinator-model">Coordinator Model</label>
-                  <select id="set-coordinator-model" name="coordinatorModel">
-                    <option value="inherit">inherit (Host Default)</option>
-                    <optgroup label="Built-in Swarm Models">
-                      <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
-                      <option value="claude-opus-5-5-medium">claude-opus-5-5-medium</option>
-                      <option value="claude-sonnet-5-5-medium">claude-sonnet-5-5-medium</option>
-                      <option value="gemini-4-hydrogen-xhigh">gemini-4-hydrogen-xhigh</option>
-                      <option value="gemini-4-hydrogen-high">gemini-4-hydrogen-high</option>
-                      <option value="gemini-3.8-flash-high">gemini-3.8-flash-high</option>
-                      <option value="gemini-3.8-flash-medium">gemini-3.8-flash-medium</option>
-                    </optgroup>
-                    <optgroup label="Legacy Tier Aliases">
-                      <option value="pro">pro</option>
-                      <option value="flash">flash</option>
-                      <option value="flash_lite">flash_lite</option>
-                    </optgroup>
+                  <label for="set-name">Project Name <span aria-hidden="true">*</span></label>
+                  <input type="text" id="set-name" name="name" required aria-invalid="false">
+                </div>
+                <div class="field">
+                  <label for="set-goal">North Star Goal (1-line summary)</label>
+                  <input type="text" id="set-goal" name="goal">
+                </div>
+                <div class="field">
+                  <label for="set-theme-mode">Appearance Theme</label>
+                  <select id="set-theme-mode" name="themeMode">
+                    <option value="system">System / Host IDE</option>
+                    <option value="light">Light</option>
+                    <option value="dark">Dark</option>
                   </select>
                 </div>
-                <div class="field">
-                  <label for="set-default-model">Default Worker Thread Model</label>
-                  <select id="set-default-model" name="defaultThreadModel">
-                    <option value="inherit">inherit (Coordinator Model)</option>
-                    <optgroup label="Built-in Swarm Models">
-                      <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
-                      <option value="claude-opus-5-5-medium">claude-opus-5-5-medium</option>
-                      <option value="claude-sonnet-5-5-medium">claude-sonnet-5-5-medium</option>
-                      <option value="gemini-4-hydrogen-xhigh">gemini-4-hydrogen-xhigh</option>
-                      <option value="gemini-4-hydrogen-high">gemini-4-hydrogen-high</option>
-                      <option value="gemini-3.8-flash-high">gemini-3.8-flash-high</option>
-                      <option value="gemini-3.8-flash-medium">gemini-3.8-flash-medium</option>
-                    </optgroup>
-                    <optgroup label="Legacy Tier Aliases">
-                      <option value="flash">flash</option>
-                      <option value="flash_lite">flash_lite</option>
-                      <option value="pro">pro</option>
-                    </optgroup>
-                  </select>
+                <div class="checkbox-row m-0">
+                  <input type="checkbox" id="chk-show-archived" name="showArchived">
+                  <label for="chk-show-archived">Show archived projects in project switcher</label>
                 </div>
-                <div class="field">
-                  <label for="set-ws-mode">Default Worker Workspace Mode</label>
-                  <select id="set-ws-mode" name="defaultWorkspaceMode">
-                    <option value="share">share (Isolated Working Copy)</option>
-                    <option value="branch">branch (Full Clone)</option>
-                    <option value="worktree">worktree (Managed Git Worktree)</option>
-                    <option value="inherit">inherit (Shared CWD)</option>
-                  </select>
+              </fieldset>
+            </details>
+
+            <!-- 6.2 Models & Routing -->
+            <details class="card settings-section" open>
+              <summary class="settings-section-summary">
+                <h2 class="card-title m-0">2. Models &amp; Routing</h2>
+              </summary>
+              <fieldset class="stack-sm mt-sm p-0">
+                <legend class="sr-only">Models &amp; Routing</legend>
+                <div class="field-grid-3">
+                  <div class="field">
+                    <label for="set-coordinator-model">Coordinator Model</label>
+                    <select id="set-coordinator-model" name="coordinatorModel" data-model-catalog="inherit">
+                      <option value="inherit">inherit (Host Default)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="set-default-model">Default Worker Thread Model</label>
+                    <select id="set-default-model" name="defaultThreadModel" data-model-catalog="inherit">
+                      <option value="inherit">inherit (Coordinator Model)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="set-ws-mode">Default Worker Workspace Mode</label>
+                    <select id="set-ws-mode" name="defaultWorkspaceMode">
+                      <option value="share">share (Isolated Working Copy)</option>
+                      <option value="branch">branch (Full Clone)</option>
+                      <option value="worktree">worktree (Managed Git Worktree)</option>
+                      <option value="inherit">inherit (Shared CWD)</option>
+                    </select>
+                  </div>
                 </div>
+                <div class="field-grid-2">
+                  <div class="field">
+                    <label for="set-role-explorer">Explorer Role Model</label>
+                    <select id="set-role-explorer" name="roleExplorerModel" data-model-catalog="inherit">
+                      <option value="inherit">inherit</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="set-role-implementer">Implementer Role Model</label>
+                    <select id="set-role-implementer" name="roleImplementerModel" data-model-catalog="inherit">
+                      <option value="inherit">inherit</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="set-role-verifier">Verifier Role Model</label>
+                    <select id="set-role-verifier" name="roleVerifierModel" data-model-catalog="inherit">
+                      <option value="inherit">inherit</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="set-role-pr-fixer">PR-Fixer Role Model</label>
+                    <select id="set-role-pr-fixer" name="rolePrFixerModel" data-model-catalog="inherit">
+                      <option value="inherit">inherit</option>
+                    </select>
+                  </div>
+                </div>
+              </fieldset>
+            </details>
+
+            <!-- 6.3 Orchestration & Environment -->
+            <details class="card settings-section" open>
+              <summary class="settings-section-summary">
+                <h2 class="card-title m-0">3. Orchestration &amp; Environment</h2>
+              </summary>
+              <div class="stack mt-sm">
+                <fieldset class="stack-sm p-0">
+                  <legend class="text-sm font-semibold mb-xs">Execution &amp; Concurrency</legend>
+                  <div class="field-grid-3">
+                    <div class="field">
+                      <label for="set-max-threads">Max Concurrent Threads</label>
+                      <input type="number" id="set-max-threads" name="maxConcurrentThreads" min="1" max="25" aria-invalid="false">
+                    </div>
+                    <div class="field">
+                      <label for="set-max-daily">Max Spawns / Day</label>
+                      <input type="number" id="set-max-daily" name="maxNewThreadsPerDay" min="1" max="2000" aria-invalid="false">
+                    </div>
+                    <div class="field">
+                      <label for="set-idle-days">Idle Auto-Resolve (Days)</label>
+                      <input type="number" id="set-idle-days" name="idleAutoResolveDays" min="1" max="365" aria-invalid="false">
+                    </div>
+                  </div>
+                  <div class="field-grid-3">
+                    <div class="field">
+                      <label for="set-exec-engine">Execution Engine</label>
+                      <select id="set-exec-engine" name="executionEngine">
+                        <option value="swarm">swarm (Built-in Swarm)</option>
+                        <option value="subagent">subagent (Native Chat / Subagent)</option>
+                        <option value="headless">headless (Headless Python SDK)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="set-claim-ttl">Dispatch Claim TTL (sec)</label>
+                      <input type="number" id="set-claim-ttl" name="dispatchClaimTtlSeconds" min="30" max="3600" aria-invalid="false">
+                    </div>
+                    <div class="field">
+                      <label for="set-match-ttl">Dispatch Match TTL (sec)</label>
+                      <input type="number" id="set-match-ttl" name="dispatchMatchTtlSeconds" min="30" max="3600" aria-invalid="false">
+                    </div>
+                  </div>
+                  <div class="checkbox-row m-0">
+                    <input type="checkbox" id="set-require-approval" name="requireApprovalBeforeSpawn">
+                    <label for="set-require-approval">Require Coordinator planning approval before spawning write-enabled Worker Threads</label>
+                  </div>
+                  <div class="checkbox-row m-0">
+                    <input type="checkbox" id="set-auto-swarm-monitor" name="autoSpawnSwarmMonitor">
+                    <label for="set-auto-swarm-monitor">Auto-spawn Swarm monitor helper to watch for stalled workers</label>
+                  </div>
+                </fieldset>
+
+                <fieldset class="stack-sm p-0">
+                  <legend class="text-sm font-semibold mb-xs">Memory &amp; Contextual RAG</legend>
+                  <div class="row-between cluster">
+                    <span class="muted text-xs">Standing Project Instructions &amp; Account Memory are managed in Memory &amp; Rules.</span>
+                    <div class="cluster-sm">
+                      <button type="button" id="btn-goto-memory-tab" class="small">Open Memory &amp; Rules <span aria-hidden="true">→</span></button>
+                      <button type="button" id="btn-set-reindex" class="small">Re-index Library</button>
+                      <button type="button" id="btn-set-consolidate-mem" class="small">Consolidate Memory</button>
+                    </div>
+                  </div>
+                  <div class="field-grid-2">
+                    <div class="field">
+                      <label for="set-max-mem-lines">MEMORY.md Max Lines (&le;200)</label>
+                      <input type="number" id="set-max-mem-lines" name="maxIndexLines" min="20" max="200" aria-invalid="false">
+                    </div>
+                    <div class="field">
+                      <label for="set-max-mem-chars">MEMORY.md Max Chars (&le;16,000)</label>
+                      <input type="number" id="set-max-mem-chars" name="maxIndexChars" min="1000" max="16000" aria-invalid="false">
+                    </div>
+                    <div class="field">
+                      <label for="set-pin-threshold">Auto-Pin Token Threshold</label>
+                      <input type="number" id="set-pin-threshold" name="autoPinLibraryTokenThreshold" min="500" max="200000" aria-invalid="false">
+                    </div>
+                    <div class="field">
+                      <label for="set-emb-provider">Embedding Provider</label>
+                      <select id="set-emb-provider" name="embeddingProvider">
+                        <option value="local_onnx">Local Air-Gapped ONNX (BAAI/bge-small-en-v1.5, 384d)</option>
+                        <option value="gemini_cloud">Cloud Gemini Embeddings (Opt-in)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="set-cloud-model">Cloud Gemini Model</label>
+                      <select id="set-cloud-model" name="cloudEmbeddingModel">
+                        <option value="gemini-embedding-2">gemini-embedding-2 (8,192 tok multimodal)</option>
+                        <option value="gemini-embedding-001">gemini-embedding-001 (2,048 tok text)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="set-header-mode">Chunk Contextual Header Mode</label>
+                      <select id="set-header-mode" name="contextualHeaderMode">
+                        <option value="structural_offline">Structural AST / Breadcrumb Offline (Default, Zero API Cost)</option>
+                        <option value="gemini_flash_lite">Cloud Gemini Flash-Lite LLM Context Prefix (Paid-Tier Opt-in)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="checkbox-row m-0">
+                    <input type="checkbox" id="set-paid-tier" name="cloudPaidTierConfirmed">
+                    <label for="set-paid-tier" class="muted">Confirm Paid-Tier <code>GEMINI_API_KEY</code> (prevents Free-Tier data logging when Cloud Gemini is selected)</label>
+                  </div>
+                </fieldset>
+
+                <fieldset class="stack-sm p-0">
+                  <legend class="text-sm font-semibold mb-xs">Environment &amp; Repositories</legend>
+                  <div class="cluster-end">
+                    <button type="button" id="btn-set-bind-repo" class="small"><span aria-hidden="true">+</span> Bind Repo</button>
+                  </div>
+                  <ul id="settings-repos-list" class="list-reset stack-sm mb-sm"></ul>
+                  <div class="field-grid-2">
+                    <div class="field">
+                      <label for="set-sandbox-mode">Sandbox Mode</label>
+                      <select id="set-sandbox-mode" name="sandboxMode">
+                        <option value="inherit">inherit (Host Default / Workspace-Only Headless)</option>
+                        <option value="enabled">enabled (Enforce Workspace Boundary)</option>
+                        <option value="disabled">disabled (Allow External Paths)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="set-network-policy">Network Policy</label>
+                      <select id="set-network-policy" name="networkPolicy">
+                        <option value="inherit">inherit (Host Default)</option>
+                        <option value="allow">allow</option>
+                        <option value="ask">ask (Prompt Interactive / Block Headless)</option>
+                        <option value="deny">deny (Block All Outbound Network)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="set-setup-cmd">Worktree Setup Command (runs once on new isolated worktree)</label>
+                    <input type="text" id="set-setup-cmd" name="setupCommand" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="e.g. npm ci --prefer-offline">
+                  </div>
+                  <div class="field">
+                    <label for="set-env-vars">Environment Variables (<code>KEY=VALUE</code>, one per line)</label>
+                    <textarea id="set-env-vars" name="envVars" rows="3" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="NODE_ENV=test"></textarea>
+                  </div>
+                  <div class="field">
+                    <label for="set-secret-refs">Secret Reference Names (comma-separated env var names; values never stored)</label>
+                    <input type="text" id="set-secret-refs" name="secretRefs" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="GITHUB_TOKEN, GEMINI_API_KEY">
+                  </div>
+                  <div id="secret-refs-status" class="cluster-sm mt-xs"></div>
+                </fieldset>
               </div>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">
-                <div class="field">
-                  <label for="set-role-explorer">Explorer Role Model</label>
-                  <select id="set-role-explorer" name="roleExplorerModel">
-                    <option value="inherit">inherit</option>
-                    <optgroup label="Built-in Swarm Models">
-                      <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
-                      <option value="claude-opus-5-5-medium">claude-opus-5-5-medium</option>
-                      <option value="claude-sonnet-5-5-medium">claude-sonnet-5-5-medium</option>
-                      <option value="gemini-4-hydrogen-xhigh">gemini-4-hydrogen-xhigh</option>
-                      <option value="gemini-4-hydrogen-high">gemini-4-hydrogen-high</option>
-                      <option value="gemini-3.8-flash-high">gemini-3.8-flash-high</option>
-                      <option value="gemini-3.8-flash-medium">gemini-3.8-flash-medium</option>
-                    </optgroup>
-                    <optgroup label="Legacy Tier Aliases">
-                      <option value="flash">flash</option>
-                      <option value="flash_lite">flash_lite</option>
-                      <option value="pro">pro</option>
-                    </optgroup>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="set-role-implementer">Implementer Role Model</label>
-                  <select id="set-role-implementer" name="roleImplementerModel">
-                    <option value="inherit">inherit</option>
-                    <optgroup label="Built-in Swarm Models">
-                      <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
-                      <option value="claude-opus-5-5-medium">claude-opus-5-5-medium</option>
-                      <option value="claude-sonnet-5-5-medium">claude-sonnet-5-5-medium</option>
-                      <option value="gemini-4-hydrogen-xhigh">gemini-4-hydrogen-xhigh</option>
-                      <option value="gemini-4-hydrogen-high">gemini-4-hydrogen-high</option>
-                      <option value="gemini-3.8-flash-high">gemini-3.8-flash-high</option>
-                      <option value="gemini-3.8-flash-medium">gemini-3.8-flash-medium</option>
-                    </optgroup>
-                    <optgroup label="Legacy Tier Aliases">
-                      <option value="flash">flash</option>
-                      <option value="flash_lite">flash_lite</option>
-                      <option value="pro">pro</option>
-                    </optgroup>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="set-role-verifier">Verifier Role Model</label>
-                  <select id="set-role-verifier" name="roleVerifierModel">
-                    <option value="inherit">inherit</option>
-                    <optgroup label="Built-in Swarm Models">
-                      <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
-                      <option value="claude-opus-5-5-medium">claude-opus-5-5-medium</option>
-                      <option value="claude-sonnet-5-5-medium">claude-sonnet-5-5-medium</option>
-                      <option value="gemini-4-hydrogen-xhigh">gemini-4-hydrogen-xhigh</option>
-                      <option value="gemini-4-hydrogen-high">gemini-4-hydrogen-high</option>
-                      <option value="gemini-3.8-flash-high">gemini-3.8-flash-high</option>
-                      <option value="gemini-3.8-flash-medium">gemini-3.8-flash-medium</option>
-                    </optgroup>
-                    <optgroup label="Legacy Tier Aliases">
-                      <option value="flash">flash</option>
-                      <option value="flash_lite">flash_lite</option>
-                      <option value="pro">pro</option>
-                    </optgroup>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="set-role-pr-fixer">PR-Fixer Role Model</label>
-                  <select id="set-role-pr-fixer" name="rolePrFixerModel">
-                    <option value="inherit">inherit</option>
-                    <optgroup label="Built-in Swarm Models">
-                      <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
-                      <option value="claude-opus-5-5-medium">claude-opus-5-5-medium</option>
-                      <option value="claude-sonnet-5-5-medium">claude-sonnet-5-5-medium</option>
-                      <option value="gemini-4-hydrogen-xhigh">gemini-4-hydrogen-xhigh</option>
-                      <option value="gemini-4-hydrogen-high">gemini-4-hydrogen-high</option>
-                      <option value="gemini-3.8-flash-high">gemini-3.8-flash-high</option>
-                      <option value="gemini-3.8-flash-medium">gemini-3.8-flash-medium</option>
-                    </optgroup>
-                    <optgroup label="Legacy Tier Aliases">
-                      <option value="flash">flash</option>
-                      <option value="flash_lite">flash_lite</option>
-                      <option value="pro">pro</option>
-                    </optgroup>
-                  </select>
-                </div>
-              </div>
-              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:8px">
-                <div class="field">
-                  <label for="set-max-threads">Max Concurrent Threads</label>
-                  <input type="number" id="set-max-threads" name="maxConcurrentThreads" min="1" max="25">
-                </div>
-                <div class="field">
-                  <label for="set-max-daily">Max Spawns / Day</label>
-                  <input type="number" id="set-max-daily" name="maxNewThreadsPerDay" min="1" max="2000">
-                </div>
-                <div class="field">
-                  <label for="set-idle-days">Idle Auto-Resolve (Days)</label>
-                  <input type="number" id="set-idle-days" name="idleAutoResolveDays" min="1" max="365">
-                </div>
-              </div>
-              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:8px">
-                <div class="field">
-                  <label for="set-exec-engine">Execution Engine</label>
-                  <select id="set-exec-engine" name="executionEngine">
-                    <option value="swarm">swarm (Built-in Swarm)</option>
-                    <option value="subagent">subagent (Native Chat / Subagent)</option>
-                    <option value="headless">headless (Headless Python SDK)</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="set-claim-ttl">Dispatch Claim TTL (sec)</label>
-                  <input type="number" id="set-claim-ttl" name="dispatchClaimTtlSeconds" min="30" max="3600">
-                </div>
-                <div class="field">
-                  <label for="set-match-ttl">Dispatch Match TTL (sec)</label>
-                  <input type="number" id="set-match-ttl" name="dispatchMatchTtlSeconds" min="30" max="3600">
-                </div>
-              </div>
-              <div class="checkbox-row" style="margin-top:8px;margin-bottom:0">
-                <input type="checkbox" id="set-require-approval" name="requireApprovalBeforeSpawn">
-                <label for="set-require-approval">Require Coordinator planning approval before spawning write-enabled Worker Threads</label>
-              </div>
-              <div class="checkbox-row" style="margin-top:6px;margin-bottom:0">
-                <input type="checkbox" id="set-auto-swarm-monitor" name="autoSpawnSwarmMonitor">
-                <label for="set-auto-swarm-monitor">Auto-spawn Swarm monitor helper to watch for stalled workers</label>
-              </div>
-              <div class="checkbox-row" style="margin-top:6px;margin-bottom:0">
-                <input type="checkbox" id="chk-show-archived" name="showArchived">
-                <label for="chk-show-archived">Show archived projects in project switcher</label>
-              </div>
+            </details>
+
+            <div class="mt-xs">
+              <button type="submit" id="btn-save-settings" class="primary">Save Project Settings</button>
             </div>
 
-            <!-- 6.2 Memory & Contextual RAG -->
-            <div class="card">
-              <div class="card-header">
-                <h3 class="card-title">2. Memory &amp; Contextual RAG</h3>
-                <div style="display:flex;gap:6px">
-                  <button type="button" id="btn-set-reindex" class="small">Re-index Library</button>
-                  <button type="button" id="btn-set-consolidate-mem" class="small">Consolidate Memory</button>
-                </div>
-              </div>
-              <div class="row-between" style="margin-bottom:4px">
-                <label for="set-instructions" style="font-weight:600;font-size:12px">Standing Project Instructions (&le;16,000 chars)</label>
-                <span id="inst-counter" class="badge">0 / 16,000</span>
-              </div>
-              <textarea id="set-instructions" name="instructions" rows="5" placeholder="Coding conventions, PR rules, test commands..."></textarea>
-
-              <div class="checkbox-row" style="margin-top:8px">
-                <input type="checkbox" id="set-acct-mem" name="useAccountMemory">
-                <label for="set-acct-mem">Bridge cross-project <code>ACCOUNT_MEMORY.md</code> (off by default for strict Claude Projects isolation)</label>
-              </div>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-                <div class="field">
-                  <label for="set-max-mem-lines">MEMORY.md Max Lines (&le;200)</label>
-                  <input type="number" id="set-max-mem-lines" name="maxIndexLines" min="20" max="200">
-                </div>
-                <div class="field">
-                  <label for="set-max-mem-chars">MEMORY.md Max Chars (&le;16,000)</label>
-                  <input type="number" id="set-max-mem-chars" name="maxIndexChars" min="1000" max="16000">
-                </div>
-                <div class="field">
-                  <label for="set-pin-threshold">Auto-Pin Token Threshold</label>
-                  <input type="number" id="set-pin-threshold" name="autoPinLibraryTokenThreshold" min="500" max="200000">
-                </div>
-                <div class="field">
-                  <label for="set-emb-provider">Embedding Provider</label>
-                  <select id="set-emb-provider" name="embeddingProvider">
-                    <option value="local_onnx">Local Air-Gapped ONNX (BAAI/bge-small-en-v1.5, 384d)</option>
-                    <option value="gemini_cloud">Cloud Gemini Embeddings (Opt-in)</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="set-cloud-model">Cloud Gemini Model</label>
-                  <select id="set-cloud-model" name="cloudEmbeddingModel">
-                    <option value="gemini-embedding-2">gemini-embedding-2 (8,192 tok multimodal)</option>
-                    <option value="gemini-embedding-001">gemini-embedding-001 (2,048 tok text)</option>
-                  </select>
-                </div>
-              </div>
-              <div class="field" style="margin-top:8px">
-                <label for="set-header-mode">Chunk Contextual Header Mode</label>
-                <select id="set-header-mode" name="contextualHeaderMode">
-                  <option value="structural_offline">Structural AST / Breadcrumb Offline (Default, Zero API Cost)</option>
-                  <option value="gemini_flash_lite">Cloud Gemini Flash-Lite LLM Context Prefix (Paid-Tier Opt-in)</option>
-                </select>
-              </div>
-              <div class="checkbox-row" style="margin-top:8px;margin-bottom:0">
-                <input type="checkbox" id="set-paid-tier" name="cloudPaidTierConfirmed">
-                <label for="set-paid-tier" class="muted">Confirm Paid-Tier <code>GEMINI_API_KEY</code> (prevents Free-Tier data logging when Cloud Gemini is selected)</label>
-              </div>
-            </div>
-
-            <!-- 6.3 Environment & Repositories -->
-            <div class="card">
-              <div class="card-header">
-                <h3 class="card-title">3. Environment &amp; Repositories</h3>
-                <button type="button" id="btn-set-bind-repo" class="small">+ Bind Repo</button>
-              </div>
-              <div id="settings-repos-list" style="margin-bottom:10px"></div>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-                <div class="field">
-                  <label for="set-sandbox-mode">Sandbox Mode</label>
-                  <select id="set-sandbox-mode" name="sandboxMode">
-                    <option value="inherit">inherit (Host Default / Workspace-Only Headless)</option>
-                    <option value="enabled">enabled (Enforce Workspace Boundary)</option>
-                    <option value="disabled">disabled (Allow External Paths)</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="set-network-policy">Network Policy</label>
-                  <select id="set-network-policy" name="networkPolicy">
-                    <option value="inherit">inherit (Host Default)</option>
-                    <option value="allow">allow</option>
-                    <option value="ask">ask (Prompt Interactive / Block Headless)</option>
-                    <option value="deny">deny (Block All Outbound Network)</option>
-                  </select>
-                </div>
-              </div>
-              <div class="field" style="margin-top:8px">
-                <label for="set-setup-cmd">Worktree Setup Command (runs once on new isolated worktree)</label>
-                <input type="text" id="set-setup-cmd" name="setupCommand" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="e.g. npm ci --prefer-offline">
-              </div>
-              <div class="field" style="margin-top:8px">
-                <label for="set-env-vars">Environment Variables (<code>KEY=VALUE</code>, one per line)</label>
-                <textarea id="set-env-vars" name="envVars" rows="3" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="NODE_ENV=test"></textarea>
-              </div>
-              <div class="field" style="margin-top:8px">
-                <label for="set-secret-refs">Secret Reference Names (comma-separated env var names; values never stored)</label>
-                <input type="text" id="set-secret-refs" name="secretRefs" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="GITHUB_TOKEN, GEMINI_API_KEY">
-              </div>
-              <div id="secret-refs-status" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"></div>
-              <div style="margin-top:12px">
-                <button type="submit" id="btn-save-settings" class="primary">Save Project Settings</button>
+            <div id="settings-sticky-bar" class="settings-sticky-bar cluster cluster-between" hidden>
+              <span class="text-sm font-semibold">Unsaved settings changes</span>
+              <div class="cluster-sm">
+                <button type="button" id="btn-settings-sticky-reset" class="small">Reset</button>
+                <button type="button" id="btn-settings-sticky-save" class="primary small">Save Settings</button>
               </div>
             </div>
           </form>
 
           <!-- 6.4 Plugins & Scheduled Cron Routines -->
           <div class="card">
-            <h3 class="card-title" style="margin-bottom:8px">4. Plugins &amp; Scheduled Cron Routines</h3>
-            <div id="plugins-list" style="margin-bottom:12px"></div>
-            <div class="card-header" style="margin-top:8px">
-              <strong style="font-size:12.5px">Scheduled Cron Routines (30s Runner: Swarm-First + Headless Fallback)</strong>
-              <button type="button" id="btn-new-routine" class="small">+ Add Routine</button>
+            <h2 class="card-title mb-sm">4. Plugins &amp; Scheduled Cron Routines</h2>
+            <ul id="plugins-list" class="list-reset stack-sm mb-md"></ul>
+            <div class="card-header mt-sm">
+              <h3 class="card-title m-0">Scheduled Cron Routines (30s Runner: Swarm-First + Headless Fallback)</h3>
+              <button type="button" id="btn-new-routine" class="small"><span aria-hidden="true">+</span> Add Routine</button>
             </div>
-            <div id="routines-list"></div>
+            <ul id="routines-list" class="list-reset stack-sm"></ul>
           </div>
 
           <!-- 6.5 Connectors & Runtime Diagnostics -->
           <div class="card">
             <div class="card-header">
-              <h3 class="card-title">5. Connectors &amp; Runtime Diagnostics</h3>
-              <button type="button" id="btn-refresh-diagnostics" class="small">↻ Refresh Diagnostics</button>
+              <h2 class="card-title">5. Connectors &amp; Runtime Diagnostics</h2>
+              <button type="button" id="btn-refresh-diagnostics" class="small"><span aria-hidden="true">↻</span> Refresh Diagnostics</button>
             </div>
-            <div id="connectors-list"></div>
+            <ul id="connectors-list" class="list-reset stack-sm"></ul>
           </div>
 
           <!-- 6.6 Sharing, RBAC & Point-in-Time Snapshots -->
           <div class="card">
-            <h3 class="card-title" style="margin-bottom:8px">6. Sharing, RBAC &amp; Point-in-Time Snapshots</h3>
-            <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:10px">
-              <div class="field" style="margin:0;min-width:180px">
+            <h2 class="card-title mb-sm">6. Sharing, RBAC &amp; Point-in-Time Snapshots</h2>
+            <div class="cluster cluster-end mb-md">
+              <div class="field m-0 flex-grow-min">
                 <label for="set-visibility">Project Visibility</label>
                 <select id="set-visibility" name="visibility">
                   <option value="private">Private</option>
@@ -605,31 +573,31 @@
               </div>
               <button type="button" id="btn-save-visibility" class="small">Save Visibility</button>
             </div>
-            <div id="members-list" style="margin-bottom:8px"></div>
-            <form id="form-add-member" action="#" method="post" aria-label="Add project member" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+            <ul id="members-list" class="list-reset stack-sm mb-sm"></ul>
+            <form id="form-add-member" action="#" method="post" aria-label="Add project member" class="cluster-sm mb-md">
               <label for="mem-principal" class="muted">Member:</label>
-              <input type="text" id="mem-principal" name="principal" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="username or email" style="flex:1;min-width:140px">
+              <input type="text" id="mem-principal" name="principal" class="flex-grow-min min-w-0" required aria-invalid="false" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="username or email">
               <label for="mem-role" class="muted">Role:</label>
               <select id="mem-role" name="role">
                 <option value="editor">Can edit (editor)</option>
                 <option value="viewer">Can view (viewer)</option>
                 <option value="owner">Owner (owner)</option>
               </select>
-              <button type="submit" id="btn-add-member" class="small">+ Add Member</button>
+              <button type="submit" id="btn-add-member" class="small"><span aria-hidden="true">+</span> Add Member</button>
             </form>
 
             <div class="card-header">
-              <strong style="font-size:12.5px">Activity Feed &amp; Point-in-Time Snapshots</strong>
-              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <h3 class="card-title m-0">Activity Feed &amp; Point-in-Time Snapshots</h3>
+              <div class="cluster">
                 <span id="snapshots-feed-badge" class="badge">0 in Activity Feed</span>
-                <div class="checkbox-row" style="margin:0">
+                <div class="checkbox-row m-0">
                   <input type="checkbox" id="chk-feed-only" name="feedOnly">
                   <label for="chk-feed-only" class="muted">Feed only</label>
                 </div>
-                <button type="button" id="btn-new-snapshot" class="small">+ Create Snapshot</button>
+                <button type="button" id="btn-new-snapshot" class="small"><span aria-hidden="true">+</span> Create Snapshot</button>
               </div>
             </div>
-            <div id="snapshots-list"></div>
+            <ul id="snapshots-list" class="list-reset stack-sm"></ul>
           </div>
         </div>
       </div>
@@ -639,21 +607,21 @@
   <!-- MODAL: New Project -->
   <dialog id="dlg-new-project" closedby="closerequest" data-authoring-modal="1" aria-labelledby="dlg-np-title">
     <form action="#" method="post" class="dialog-body" id="form-new-project" aria-labelledby="dlg-np-title">
-      <h3 id="dlg-np-title" style="margin:0">Initialize AGY Project</h3>
+      <h2 id="dlg-np-title" class="dialog-title m-0">Initialize AGY Project</h2>
       <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="np-name">Project Name <span aria-hidden="true">*</span></label>
-        <input type="text" id="np-name" name="name" required autofocus placeholder="e.g. Payments Refactor">
+        <input type="text" id="np-name" name="name" required aria-invalid="false" autofocus placeholder="e.g. Payments Refactor">
       </div>
       <div class="field">
         <label for="np-ws">Absolute Workspace Path <span aria-hidden="true">*</span></label>
-        <input type="text" id="np-ws" name="workspacePath" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/Users/username/code/my-repo">
+        <input type="text" id="np-ws" name="workspacePath" required aria-invalid="false" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/Users/username/code/my-repo">
       </div>
       <div class="field">
         <label for="np-goal">North Star Goal</label>
         <input type="text" id="np-goal" name="goal" placeholder="1-sentence project objective">
       </div>
-      <div class="row-between" style="margin-top:6px">
+      <div class="row-between mt-sm">
         <button type="button" data-close-dlg="dlg-new-project">Cancel</button>
         <button type="submit" id="btn-submit-new-project" class="primary">Create Project</button>
       </div>
@@ -663,11 +631,11 @@
   <!-- MODAL: Bind Git Repository -->
   <dialog id="dlg-bind-repo" closedby="any" aria-labelledby="dlg-br-title">
     <form action="#" method="post" class="dialog-body" id="form-bind-repo" aria-labelledby="dlg-br-title">
-      <h3 id="dlg-br-title" style="margin:0">Bind Git Repository</h3>
+      <h2 id="dlg-br-title" class="dialog-title m-0">Bind Git Repository</h2>
       <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="br-path">Local Repository Path <span aria-hidden="true">*</span></label>
-        <input type="text" id="br-path" name="localPath" required autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/Users/username/code/service-repo">
+        <input type="text" id="br-path" name="localPath" required aria-invalid="false" autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/Users/username/code/service-repo">
       </div>
       <div class="field">
         <label for="br-name">Display Name (optional)</label>
@@ -687,11 +655,11 @@
   <!-- MODAL: Propose Thread -->
   <dialog id="dlg-propose-thread" closedby="closerequest" data-authoring-modal="1" aria-labelledby="dlg-pt-title">
     <form action="#" method="post" class="dialog-body" id="form-propose-thread" aria-labelledby="dlg-pt-title">
-      <h3 id="dlg-pt-title" style="margin:0">Propose Worker Thread</h3>
+      <h2 id="dlg-pt-title" class="dialog-title m-0">Propose Worker Thread</h2>
       <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="pt-title">Thread Title <span aria-hidden="true">*</span></label>
-        <input type="text" id="pt-title" name="title" required autofocus placeholder="Implement OAuth PKCE callback">
+        <input type="text" id="pt-title" name="title" required aria-invalid="false" autofocus placeholder="Implement OAuth PKCE callback">
       </div>
       <div class="field">
         <label for="pt-role">Worker Role</label>
@@ -704,25 +672,11 @@
       </div>
       <div class="field">
         <label for="nt-model">Worker Model</label>
-        <select id="nt-model" name="model">
+        <select id="nt-model" name="model" data-model-catalog="inherit">
           <option value="inherit">inherit (Role / Default Model)</option>
-          <optgroup label="Built-in Swarm Models">
-            <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
-            <option value="claude-opus-5-5-medium">claude-opus-5-5-medium</option>
-            <option value="claude-sonnet-5-5-medium">claude-sonnet-5-5-medium</option>
-            <option value="gemini-4-hydrogen-xhigh">gemini-4-hydrogen-xhigh</option>
-            <option value="gemini-4-hydrogen-high">gemini-4-hydrogen-high</option>
-            <option value="gemini-3.8-flash-high">gemini-3.8-flash-high</option>
-            <option value="gemini-3.8-flash-medium">gemini-3.8-flash-medium</option>
-          </optgroup>
-          <optgroup label="Legacy Tier Aliases">
-            <option value="pro">pro</option>
-            <option value="flash">flash</option>
-            <option value="flash_lite">flash_lite</option>
-          </optgroup>
         </select>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <div class="field-grid-2">
         <div class="field">
           <label for="pt-ws-mode">Workspace Mode</label>
           <select id="pt-ws-mode" name="workspaceMode">
@@ -746,7 +700,7 @@
       </div>
       <div class="field">
         <label for="pt-desc">Task Brief &amp; Acceptance Criteria <span aria-hidden="true">*</span></label>
-        <textarea id="pt-desc" name="description" rows="4" required></textarea>
+        <textarea id="pt-desc" name="description" rows="4" required aria-invalid="false"></textarea>
       </div>
       <div class="row-between">
         <button type="button" data-close-dlg="dlg-propose-thread">Cancel</button>
@@ -758,23 +712,23 @@
   <!-- MODAL: Upsert Memory Topic -->
   <dialog id="dlg-topic" closedby="closerequest" data-authoring-modal="1" aria-labelledby="dlg-top-title">
     <form action="#" method="post" class="dialog-body" id="form-topic" aria-labelledby="dlg-top-title">
-      <h3 id="dlg-top-title" style="margin:0">Upsert Memory Topic</h3>
+      <h2 id="dlg-top-title" class="dialog-title m-0">Upsert Memory Topic</h2>
       <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="top-slug">Topic Slug <span aria-hidden="true">*</span></label>
-        <input type="text" id="top-slug" name="topicSlug" required autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="architecture-decisions">
+        <input type="text" id="top-slug" name="topicSlug" required aria-invalid="false" autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="architecture-decisions">
       </div>
       <div class="field">
         <label for="top-title">Title <span aria-hidden="true">*</span></label>
-        <input type="text" id="top-title" name="title" required placeholder="Architecture Decisions">
+        <input type="text" id="top-title" name="title" required aria-invalid="false" placeholder="Architecture Decisions">
       </div>
       <div class="field">
         <label for="top-summary">1-Line Index Summary (for MEMORY.md) <span aria-hidden="true">*</span></label>
-        <input type="text" id="top-summary" name="indexSummaryLine" required placeholder="Key API boundaries and database invariants">
+        <input type="text" id="top-summary" name="indexSummaryLine" required aria-invalid="false" placeholder="Key API boundaries and database invariants">
       </div>
       <div class="field">
         <label for="top-body">Markdown Body <span aria-hidden="true">*</span></label>
-        <textarea id="top-body" name="markdownBody" rows="6" required></textarea>
+        <textarea id="top-body" name="markdownBody" rows="6" required aria-invalid="false"></textarea>
       </div>
       <div class="row-between">
         <button type="button" data-close-dlg="dlg-topic">Cancel</button>
@@ -786,18 +740,18 @@
   <!-- MODAL: Add / Edit Routine -->
   <dialog id="dlg-routine" closedby="closerequest" data-authoring-modal="1" aria-labelledby="dlg-rt-title">
     <form action="#" method="post" class="dialog-body" id="form-routine" aria-labelledby="dlg-rt-title">
-      <h3 id="dlg-rt-title" style="margin:0">Add Scheduled Cron Routine</h3>
+      <h2 id="dlg-rt-title" class="dialog-title m-0">Add Scheduled Cron Routine</h2>
       <div class="dialog-alert" role="alert" hidden></div>
       <input type="hidden" id="rt-id" name="routineId">
       <div class="field">
         <label for="rt-name">Routine Name <span aria-hidden="true">*</span></label>
-        <input type="text" id="rt-name" name="name" required autofocus placeholder="Morning Test Audit">
+        <input type="text" id="rt-name" name="name" required aria-invalid="false" autofocus placeholder="Morning Test Audit">
       </div>
       <div class="field">
         <label for="rt-cron">5-Field Cron Expression <span aria-hidden="true">*</span></label>
-        <input type="text" id="rt-cron" name="cronExpr" required autocorrect="off" autocapitalize="none" spellcheck="false" value="0 9 * * 1-5">
+        <input type="text" id="rt-cron" name="cronExpr" required aria-invalid="false" autocorrect="off" autocapitalize="none" spellcheck="false" value="0 9 * * 1-5">
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <div class="field-grid-2">
         <div class="field">
           <label for="rt-role">Target Role</label>
           <select id="rt-role" name="targetRole">
@@ -817,13 +771,13 @@
           </select>
         </div>
       </div>
-      <div class="checkbox-row" style="margin-bottom:0">
+      <div class="checkbox-row m-0">
         <input type="checkbox" id="rt-enabled" name="enabled" checked>
         <label for="rt-enabled">Enabled (run automatically on cron schedule)</label>
       </div>
       <div class="field">
         <label for="rt-prompt">Prompt <span aria-hidden="true">*</span></label>
-        <textarea id="rt-prompt" name="prompt" rows="4" required placeholder="Check recent commits and summarize test health."></textarea>
+        <textarea id="rt-prompt" name="prompt" rows="4" required aria-invalid="false" placeholder="Check recent commits and summarize test health."></textarea>
       </div>
       <div class="row-between">
         <button type="button" data-close-dlg="dlg-routine">Cancel</button>
@@ -835,17 +789,17 @@
   <!-- MODAL: Create Point-in-Time Snapshot (replaces window.prompt blocked in sandboxed iframes) -->
   <dialog id="dlg-snapshot" closedby="any" aria-labelledby="dlg-snap-title">
     <form action="#" method="post" class="dialog-body" id="form-snapshot" aria-labelledby="dlg-snap-title">
-      <h3 id="dlg-snap-title" style="margin:0">Create Point-in-Time Chat Snapshot</h3>
+      <h2 id="dlg-snap-title" class="dialog-title m-0">Create Point-in-Time Chat Snapshot</h2>
       <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="snap-conv-id">Conversation ID <span aria-hidden="true">*</span></label>
-        <input type="text" id="snap-conv-id" name="conversationId" required autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+        <input type="text" id="snap-conv-id" name="conversationId" required aria-invalid="false" autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
       </div>
       <div class="field">
         <label for="snap-title">Snapshot Title</label>
         <input type="text" id="snap-title" name="title" placeholder="Optional snapshot label">
       </div>
-      <div class="checkbox-row" style="margin-bottom:0">
+      <div class="checkbox-row m-0">
         <input type="checkbox" id="snap-publish-feed" name="publishToFeed">
         <label for="snap-publish-feed">Publish to Project Activity Feed</label>
       </div>
@@ -857,41 +811,41 @@
   </dialog>
 
   <!-- MODAL: Thread Detail & Live Steering -->
-  <dialog id="dlg-thread-detail" closedby="any" aria-labelledby="dlg-td-title">
+  <dialog id="dlg-thread-detail" class="dialog-wide" closedby="any" aria-labelledby="dlg-td-title">
     <div class="dialog-body">
       <div class="row-between">
-        <h3 id="dlg-td-title" style="margin:0">Thread Inspector</h3>
-        <div style="display:flex;gap:6px">
-          <button type="button" id="btn-td-open-conv" class="small" hidden>↗ Open Subagent Conversation</button>
+        <h2 id="dlg-td-title" class="dialog-title m-0">Thread Inspector</h2>
+        <div class="cluster-sm">
+          <button type="button" id="btn-td-open-conv" class="small" hidden><span aria-hidden="true">↗</span> Open Subagent Conversation</button>
           <button type="button" data-close-dlg="dlg-thread-detail" class="small" autofocus>Close</button>
         </div>
       </div>
       <div class="dialog-alert" role="alert" hidden></div>
       <div id="td-meta" class="muted mono"></div>
       <section id="td-worktree-section" hidden aria-labelledby="td-wt-heading">
-        <div class="row-between" style="margin-bottom:4px">
-          <strong id="td-wt-heading" style="font-size:12px">Managed Git Worktrees</strong>
-          <div style="display:flex;gap:6px">
+        <div class="row-between mb-xs">
+          <h3 id="td-wt-heading" class="text-xs font-semibold m-0">Managed Git Worktrees</h3>
+          <div class="cluster-sm">
             <button type="button" id="btn-td-wt-status" class="small">Inspect Status</button>
             <button type="button" id="btn-td-wt-cleanup" class="danger small">Clean Up Worktree</button>
           </div>
         </div>
-        <div id="td-worktree-list" class="muted mono" style="font-size:11px;white-space:pre-wrap"></div>
-        <div id="td-wt-status" class="muted mono" style="font-size:11px;margin-top:4px;white-space:pre-wrap" hidden></div>
+        <div id="td-worktree-list" class="muted mono text-xs pre-wrap"></div>
+        <div id="td-wt-status" class="muted mono text-xs mt-xs pre-wrap" hidden></div>
       </section>
       <pre id="td-telemetry" class="code-preview" role="region" aria-label="Thread telemetry log" tabindex="0"><code id="td-telemetry-code"></code></pre>
       <section id="td-swarm-board-section" hidden aria-labelledby="td-swarm-board-heading">
-        <div class="row-between" style="margin-bottom:4px">
-          <strong id="td-swarm-board-heading" style="font-size:12px">Swarm Board Activity</strong>
-          <button type="button" id="btn-td-refresh-board" class="small">↻ Refresh Board</button>
+        <div class="row-between mb-xs">
+          <h3 id="td-swarm-board-heading" class="text-xs font-semibold m-0">Swarm Board Activity</h3>
+          <button type="button" id="btn-td-refresh-board" class="small"><span aria-hidden="true">↻</span> Refresh Board</button>
         </div>
-        <div id="td-swarm-board-list" class="code-preview" style="max-height:180px;overflow-y:auto;white-space:normal" role="region" aria-label="Swarm board messages" tabindex="0"></div>
+        <ul id="td-swarm-board-list" class="list-reset code-preview scroll-box-sm" aria-label="Swarm board messages" tabindex="0"></ul>
       </section>
-      <form action="#" method="post" id="form-steer-thread" aria-labelledby="steer-form-label" style="display:flex;flex-direction:column;gap:8px">
+      <form action="#" method="post" id="form-steer-thread" aria-labelledby="steer-form-label" class="stack-sm">
         <input type="hidden" id="steer-thread-id" name="threadId">
         <div class="field">
           <label for="steer-input" id="steer-form-label">Live Steering / Clarification Reply <span aria-hidden="true">*</span></label>
-          <textarea id="steer-input" name="message" rows="3" required placeholder="Send instructions, answers, or feedback to this thread..."></textarea>
+          <textarea id="steer-input" name="message" rows="3" required aria-invalid="false" aria-describedby="steer-form-hint" placeholder="Send instructions, answers, or feedback to this thread..."></textarea>
         </div>
         <div class="row-between">
           <span id="steer-form-hint" class="muted">Dispatches to the Swarm Coordinator board, Sidecar SDK, or headless worker.</span>
@@ -904,28 +858,14 @@
   <!-- MODAL: Switch Swarm Worker Model -->
   <dialog id="dlg-switch-model" closedby="any" aria-labelledby="dlg-sm-title">
     <form action="#" method="post" class="dialog-body" id="form-switch-model" aria-labelledby="dlg-sm-title">
-      <h3 id="dlg-sm-title" style="margin:0">Switch Swarm Worker Model</h3>
+      <h2 id="dlg-sm-title" class="dialog-title m-0">Switch Swarm Worker Model</h2>
       <div class="dialog-alert" role="alert" hidden></div>
       <input type="hidden" id="sm-thread-id" name="threadId">
       <div id="sm-target-label" class="muted mono"></div>
       <div class="field">
         <label for="sm-model">Target Model</label>
-        <select id="sm-model" name="model" autofocus>
+        <select id="sm-model" name="model" data-model-catalog="inherit" autofocus>
           <option value="inherit">inherit (Coordinator Model)</option>
-          <optgroup label="Built-in Swarm Models">
-            <option value="claude-opus-5-5-high">claude-opus-5-5-high</option>
-            <option value="claude-opus-5-5-medium">claude-opus-5-5-medium</option>
-            <option value="claude-sonnet-5-5-medium">claude-sonnet-5-5-medium</option>
-            <option value="gemini-4-hydrogen-xhigh">gemini-4-hydrogen-xhigh</option>
-            <option value="gemini-4-hydrogen-high">gemini-4-hydrogen-high</option>
-            <option value="gemini-3.8-flash-high">gemini-3.8-flash-high</option>
-            <option value="gemini-3.8-flash-medium">gemini-3.8-flash-medium</option>
-          </optgroup>
-          <optgroup label="Legacy Tier Aliases">
-            <option value="pro">pro</option>
-            <option value="flash">flash</option>
-            <option value="flash_lite">flash_lite</option>
-          </optgroup>
         </select>
       </div>
       <div class="field">
@@ -940,12 +880,12 @@
   </dialog>
 
   <!-- MODAL: Confirm Kill Swarm Worker -->
-  <dialog id="dlg-kill-worker" closedby="closerequest" aria-labelledby="dlg-kw-title">
+  <dialog id="dlg-kill-worker" class="dialog-narrow" closedby="closerequest" aria-labelledby="dlg-kw-title">
     <form action="#" method="post" class="dialog-body" id="form-kill-worker" aria-labelledby="dlg-kw-title">
-      <h3 id="dlg-kw-title" style="margin:0;color:var(--ph-err)">Kill Swarm Worker</h3>
+      <h2 id="dlg-kw-title" class="dialog-title text-danger m-0">Kill Swarm Worker</h2>
       <div class="dialog-alert" role="alert" hidden></div>
       <input type="hidden" id="kw-thread-id" name="threadId">
-      <p id="kw-confirm-msg" style="margin:0"></p>
+      <p id="kw-confirm-msg" class="m-0"></p>
       <div class="row-between">
         <button type="button" data-close-dlg="dlg-kill-worker" autofocus>Cancel</button>
         <button type="submit" id="btn-submit-kill-worker" class="danger">Confirm Kill Worker</button>
@@ -954,12 +894,12 @@
   </dialog>
 
   <!-- MODAL: Reusable Confirmation Dialog for Destructive Actions -->
-  <dialog id="dlg-confirm" closedby="closerequest" aria-labelledby="dlg-cf-title" aria-describedby="dlg-cf-msg">
+  <dialog id="dlg-confirm" class="dialog-narrow" closedby="closerequest" aria-labelledby="dlg-cf-title" aria-describedby="dlg-cf-msg">
     <form action="#" method="post" class="dialog-body" id="form-confirm" aria-labelledby="dlg-cf-title">
-      <h3 id="dlg-cf-title" style="margin:0;color:var(--ph-err)">Confirm Action</h3>
+      <h2 id="dlg-cf-title" class="dialog-title text-danger m-0">Confirm Action</h2>
       <div class="dialog-alert" role="alert" hidden></div>
-      <p id="dlg-cf-msg" style="margin:0"></p>
-      <div class="row-between" style="margin-top:4px">
+      <p id="dlg-cf-msg" class="m-0"></p>
+      <div class="row-between mt-xs">
         <button type="button" id="btn-confirm-cancel" data-close-dlg="dlg-confirm" autofocus>Cancel</button>
         <button type="submit" id="btn-confirm-ok" class="danger">Confirm</button>
       </div>
@@ -967,31 +907,31 @@
   </dialog>
 
   <!-- MODAL: Live Swarm Board & Roster -->
-  <dialog id="dlg-swarm-board" closedby="any" aria-labelledby="dlg-sb-title" style="max-width:min(760px,95vw)">
+  <dialog id="dlg-swarm-board" class="dialog-wide" closedby="any" aria-labelledby="dlg-sb-title">
     <div class="dialog-body">
       <div class="row-between">
         <div>
-          <h3 id="dlg-sb-title" style="margin:0">Swarm Board</h3>
-          <div id="sb-summary" class="muted mono" style="margin-top:2px"></div>
+          <h2 id="dlg-sb-title" class="dialog-title m-0">Swarm Board</h2>
+          <div id="sb-summary" class="muted mono mt-xs"></div>
         </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <div class="cluster-sm">
           <button type="button" id="btn-sb-refresh" class="small">Refresh</button>
           <button type="button" id="btn-sb-focus-coord" class="small">Open Coordinator Chat</button>
           <button type="button" data-close-dlg="dlg-swarm-board" class="small" autofocus>Close</button>
         </div>
       </div>
       <div class="dialog-alert" role="alert" hidden></div>
-      <div id="sb-roster" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center" aria-label="Swarm roster and filters"></div>
-      <div id="sb-messages" class="code-preview" style="max-height:55vh;overflow:auto;white-space:normal" role="region" aria-label="Swarm board message feed" tabindex="0"></div>
+      <div id="sb-roster" class="cluster-sm" role="group" aria-label="Swarm roster and filters"></div>
+      <ul id="sb-messages" class="list-reset code-preview scroll-box-lg" aria-label="Swarm board message feed" tabindex="0"></ul>
     </div>
   </dialog>
 
   <!-- MODAL: Rollover Coordinator Session -->
   <dialog id="dlg-rollover" closedby="any" aria-labelledby="dlg-ro-title">
     <form action="#" method="post" class="dialog-body" id="form-rollover" aria-labelledby="dlg-ro-title">
-      <h3 id="dlg-ro-title" style="margin:0">Rollover Coordinator Session</h3>
+      <h2 id="dlg-ro-title" class="dialog-title m-0">Rollover Coordinator Session</h2>
       <div class="dialog-alert" role="alert" hidden></div>
-      <p id="ro-status-text" class="muted" style="margin:0"></p>
+      <p id="ro-status-text" class="muted m-0"></p>
       <div class="field">
         <label for="ro-summary">Handoff Summary</label>
         <input type="text" id="ro-summary" name="summary" autofocus placeholder="Completed Phase X; handing over to fresh Coordinator">
@@ -1008,10 +948,10 @@
   </dialog>
 
   <!-- MODAL: File / Snapshot Preview -->
-  <dialog id="dlg-preview" closedby="any" aria-labelledby="dlg-prev-title">
+  <dialog id="dlg-preview" class="dialog-wide" closedby="any" aria-labelledby="dlg-prev-title">
     <div class="dialog-body">
       <div class="row-between">
-        <h3 id="dlg-prev-title" style="margin:0">Asset Preview</h3>
+        <h2 id="dlg-prev-title" class="dialog-title m-0">Asset Preview</h2>
         <button type="button" data-close-dlg="dlg-preview" class="small" autofocus>Close</button>
       </div>
       <pre id="dlg-prev-body" class="code-preview" role="region" aria-labelledby="dlg-prev-title" tabindex="0"><code id="dlg-prev-code"></code></pre>
@@ -1021,5 +961,6 @@
   <div id="toast-region" role="region" aria-label="Notifications" class="toast-region"></div>
   <div id="toast-live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <div id="toast-live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+  <div id="form-error-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 </body>
 </html>
