@@ -13,6 +13,246 @@ let detectedWorkspacePath = "";
 let lastSeenVersion = "";
 let loadedUiAssetMtimeMs = 0;
 let pollInFlight = false;
+let initialLoadSettled = false;
+
+// ---------- Host IDE Theme Sync & Light/Dark/System Override ----------
+const THEME_MODE_STORAGE_KEY = "agy_ph_theme_mode";
+
+function parseCssColorToRgb(rawColor) {
+  const s = String(rawColor || "").trim().toLowerCase();
+  if (!s) return null;
+  if (s.startsWith("#")) {
+    const hex = s.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      const r = parseInt(hex[0] + hex[0], 16);
+      const g = parseInt(hex[1] + hex[1], 16);
+      const b = parseInt(hex[2] + hex[2], 16);
+      if ([r, g, b].every(Number.isFinite)) return { r, g, b };
+    } else if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      if ([r, g, b].every(Number.isFinite)) return { r, g, b };
+    }
+    return null;
+  }
+  const rgbMatch = s.match(/^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)/);
+  if (rgbMatch) {
+    const parseCh = (tok) => {
+      const n = parseFloat(tok);
+      if (!Number.isFinite(n)) return NaN;
+      return tok.endsWith("%") ? Math.round((Math.max(0, Math.min(100, n)) / 100) * 255) : Math.max(0, Math.min(255, n));
+    };
+    const r = parseCh(rgbMatch[1]);
+    const g = parseCh(rgbMatch[2]);
+    const b = parseCh(rgbMatch[3]);
+    if ([r, g, b].every(Number.isFinite)) return { r, g, b };
+    return null;
+  }
+  const hslMatch = s.match(/^hsla?\(\s*([0-9.]+)(?:deg)?\s*[,\s]\s*([0-9.]+)%\s*[,\s]\s*([0-9.]+)%/);
+  if (hslMatch) {
+    const h = ((parseFloat(hslMatch[1]) % 360) + 360) % 360;
+    const sat = Math.max(0, Math.min(100, parseFloat(hslMatch[2]))) / 100;
+    const lit = Math.max(0, Math.min(100, parseFloat(hslMatch[3]))) / 100;
+    const c = (1 - Math.abs(2 * lit - 1)) * sat;
+    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+    const m = lit - c / 2;
+    let r1 = 0; let g1 = 0; let b1 = 0;
+    if (h < 60) { r1 = c; g1 = x; }
+    else if (h < 120) { r1 = x; g1 = c; }
+    else if (h < 180) { g1 = c; b1 = x; }
+    else if (h < 240) { g1 = x; b1 = c; }
+    else if (h < 300) { r1 = x; b1 = c; }
+    else { r1 = c; b1 = x; }
+    return {
+      r: Math.round((r1 + m) * 255),
+      g: Math.round((g1 + m) * 255),
+      b: Math.round((b1 + m) * 255)
+    };
+  }
+  return null;
+}
+
+function computeRelativeLuminance({ r, g, b }) {
+  const toLinear = (v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+function detectHostThemePolarity(explicitVars) {
+  const rawBg =
+    (explicitVars && typeof explicitVars["--background"] === "string" && explicitVars["--background"].trim()) ||
+    getComputedStyle(document.documentElement).getPropertyValue("--background").trim();
+  const rgb = parseCssColorToRgb(rawBg);
+  if (!rgb) return "";
+  return computeRelativeLuminance(rgb) < 0.3 ? "dark" : "light";
+}
+
+function getStoredThemeMode() {
+  try {
+    const val = localStorage.getItem(THEME_MODE_STORAGE_KEY);
+    if (val === "light" || val === "dark" || val === "system") return val;
+  } catch {}
+  return "system";
+}
+
+function applyThemeMode(mode, hostCssVars) {
+  const normalized = mode === "light" || mode === "dark" ? mode : "system";
+  document.documentElement.dataset.themeMode = normalized;
+  if (normalized === "light" || normalized === "dark") {
+    document.documentElement.dataset.theme = normalized;
+    return;
+  }
+  const hostPolarity = detectHostThemePolarity(hostCssVars);
+  if (hostPolarity) {
+    document.documentElement.dataset.theme = hostPolarity;
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+}
+
+applyThemeMode(getStoredThemeMode());
+
+window.addEventListener("message", (event) => {
+  if (event?.data?.type === "theme-change") {
+    const vars = event.data?.payload?.cssVariables;
+    if (getStoredThemeMode() === "system") {
+      applyThemeMode("system", vars);
+    }
+  }
+});
+
+if (typeof window.matchMedia === "function") {
+  try {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", () => {
+        if (getStoredThemeMode() === "system") applyThemeMode("system");
+      });
+    }
+  } catch {}
+}
+
+// ---------- Canonical Model Catalog & Shared UI Helpers ----------
+const MODEL_CATALOG = [
+  {
+    label: "Built-in Swarm Models",
+    options: [
+      "claude-opus-5-5-high",
+      "claude-opus-5-5-medium",
+      "claude-sonnet-5-5-medium",
+      "gemini-4-hydrogen-xhigh",
+      "gemini-4-hydrogen-high",
+      "gemini-3.8-flash-high",
+      "gemini-3.8-flash-medium"
+    ]
+  },
+  {
+    label: "Legacy Tier Aliases",
+    options: ["pro", "flash", "flash_lite"]
+  }
+];
+
+function populateModelCatalogSelects() {
+  const selects = document.querySelectorAll("select[data-model-catalog]");
+  for (const sel of selects) {
+    if (sel.dataset.modelCatalogPopulated === "1") continue;
+    const existingValues = new Set(Array.from(sel.options).map((o) => o.value));
+    for (const group of MODEL_CATALOG) {
+      const optgroup = document.createElement("optgroup");
+      optgroup.label = group.label;
+      let added = 0;
+      for (const modelId of group.options) {
+        if (existingValues.has(modelId)) continue;
+        const opt = document.createElement("option");
+        opt.value = modelId;
+        opt.textContent = modelId;
+        optgroup.appendChild(opt);
+        existingValues.add(modelId);
+        added++;
+      }
+      if (added > 0) sel.appendChild(optgroup);
+    }
+    sel.dataset.modelCatalogPopulated = "1";
+  }
+}
+
+populateModelCatalogSelects();
+
+async function withButtonBusy(btn, fn) {
+  if (!btn) return await fn();
+  if (btn.getAttribute("aria-busy") === "true" || btn.disabled) return;
+  const wasDisabled = btn.disabled;
+  btn.disabled = true;
+  btn.setAttribute("aria-busy", "true");
+  try {
+    return await fn();
+  } finally {
+    btn.removeAttribute("aria-busy");
+    if (!wasDisabled && btn.dataset.lockedDisabled !== "1") {
+      btn.disabled = false;
+    }
+  }
+}
+
+function setButtonContent(btn, iconGlyph, labelText, iconAfter = false) {
+  if (!btn) return;
+  btn.replaceChildren();
+  if (!iconGlyph) {
+    btn.textContent = labelText || "";
+    return;
+  }
+  const iconSpan = document.createElement("span");
+  iconSpan.setAttribute("aria-hidden", "true");
+  iconSpan.textContent = iconGlyph;
+  if (!labelText) {
+    btn.appendChild(iconSpan);
+    return;
+  }
+  if (iconAfter) {
+    btn.append(document.createTextNode(`${labelText} `), iconSpan);
+  } else {
+    btn.append(iconSpan, document.createTextNode(` ${labelText}`));
+  }
+}
+
+const dateTimeFormatter =
+  typeof Intl !== "undefined" && typeof Intl.DateTimeFormat === "function"
+    ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
+    : null;
+const relTimeFormatter =
+  typeof Intl !== "undefined" && typeof Intl.RelativeTimeFormat === "function"
+    ? new Intl.RelativeTimeFormat(undefined, { numeric: "auto" })
+    : null;
+
+function formatTimestampEl(iso) {
+  const raw = String(iso || "").trim();
+  const normalizedIso = raw.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})/, "$1T$2");
+  const el = document.createElement("time");
+  const ts = Date.parse(normalizedIso);
+  if (Number.isFinite(ts)) {
+    const dt = new Date(ts);
+    el.dateTime = dt.toISOString();
+    const absLabel = dateTimeFormatter ? dateTimeFormatter.format(dt) : dt.toLocaleString();
+    el.title = absLabel;
+    const diffSec = Math.round((ts - Date.now()) / 1000);
+    const absSec = Math.abs(diffSec);
+    if (relTimeFormatter && absSec < 86400 * 7) {
+      if (absSec < 60) el.textContent = relTimeFormatter.format(diffSec, "second");
+      else if (absSec < 3600) el.textContent = relTimeFormatter.format(Math.round(diffSec / 60), "minute");
+      else if (absSec < 86400) el.textContent = relTimeFormatter.format(Math.round(diffSec / 3600), "hour");
+      else el.textContent = relTimeFormatter.format(Math.round(diffSec / 86400), "day");
+    } else {
+      el.textContent = absLabel;
+    }
+  } else {
+    if (raw) el.dateTime = raw;
+    el.textContent = raw;
+  }
+  return el;
+}
 
 function inferProjectNameFromPath(wsPath) {
   if (!wsPath) return "";
@@ -317,7 +557,7 @@ function renderToastItem(msg, isError, opts = {}) {
   closeBtn.type = "button";
   closeBtn.className = "toast-close";
   closeBtn.setAttribute("aria-label", "Dismiss notification");
-  closeBtn.textContent = "×";
+  setButtonContent(closeBtn, "×", "");
   closeBtn.addEventListener("click", () => dismissToastItem(item));
 
   item.append(iconSpan, msgSpan, closeBtn);
@@ -438,7 +678,7 @@ function openConfirmDialog({ title, message, confirmLabel = "Confirm", isDanger 
   const okBtn = document.getElementById("btn-confirm-ok");
   if (titleEl) {
     titleEl.textContent = title || "Confirm Action";
-    titleEl.style.color = isDanger ? "var(--ph-err)" : "";
+    titleEl.classList.toggle("text-danger", Boolean(isDanger));
   }
   if (msgEl) msgEl.textContent = message || "Are you sure you want to continue?";
   if (okBtn) {
@@ -553,6 +793,23 @@ function flushTabRenderIfDirty(tabId) {
   renderTabById(tabId);
 }
 
+const TAB_TITLES = {
+  "tab-overview": "Overview",
+  "tab-threads": "Threads",
+  "tab-library": "Library",
+  "tab-memory": "Memory",
+  "tab-prs": "Pull Requests",
+  "tab-settings": "Settings"
+};
+
+function updateDocumentTitle() {
+  const tabLabel = TAB_TITLES[getActiveTabId()] || "Overview";
+  const projName = state.initialized && state.config?.name ? String(state.config.name).trim() : "";
+  document.title = projName
+    ? `${tabLabel} · ${projName} — Project Hub`
+    : `${tabLabel} — Project Hub`;
+}
+
 function selectTab(nextTab) {
   if (!nextTab) return;
   const nextIdx = tabs.indexOf(nextTab);
@@ -560,6 +817,8 @@ function selectTab(nextTab) {
   const nextPanel = panels[nextIdx];
   if (nextTab.getAttribute("aria-selected") === "true" && nextPanel && nextPanel.hidden === false) {
     flushTabRenderIfDirty(nextTab.id);
+    updateDocumentTitle();
+    syncWorkingTimer();
     return;
   }
   for (let i = 0; i < tabs.length; i++) {
@@ -568,14 +827,15 @@ function selectTab(nextTab) {
     tabs[i].toggleAttribute("focusgroupstart", isSel);
     if (isSel) {
       panels[i].hidden = false;
-      panels[i].setAttribute("tabindex", "0");
     } else {
       panels[i].hidden = "until-found";
-      panels[i].removeAttribute("tabindex");
     }
+    panels[i].removeAttribute("tabindex");
   }
   syncTabIndex();
   flushTabRenderIfDirty(nextTab.id);
+  updateDocumentTitle();
+  syncWorkingTimer();
   try {
     nextTab.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
   } catch {
@@ -697,11 +957,156 @@ document.querySelectorAll("[data-close-dlg]").forEach((btn) => {
 // ---------- Sandbox-Proof Form Validation & Submission (works even without allow-forms) ----------
 const formHandlers = new Map();
 
-function clearFieldErrorOnInput(ctrl) {
-  if (ctrl._boundClearErr) return;
-  ctrl._boundClearErr = true;
-  ctrl.addEventListener("input", () => {
-    ctrl.removeAttribute("aria-invalid");
+function announceFormError(message) {
+  const text = String(message || "").trim();
+  if (!text) return;
+  const announcer = document.getElementById("form-error-announcer");
+  if (announcer) {
+    announcer.textContent = "";
+    queueMicrotask(() => {
+      announcer.textContent = text;
+    });
+    return;
+  }
+  announceA11y(text, false);
+}
+
+function isControlSkippable(ctrl) {
+  if (!ctrl || ctrl.disabled || ctrl.hidden) return true;
+  const tag = String(ctrl.tagName || "").toUpperCase();
+  if (tag !== "INPUT" && tag !== "SELECT" && tag !== "TEXTAREA") return true;
+  if (tag === "INPUT") {
+    const t = String(ctrl.type || "text").toLowerCase();
+    if (t === "hidden" || t === "button" || t === "submit" || t === "reset" || t === "image") return true;
+  }
+  if (typeof ctrl.closest === "function" && ctrl.closest("[hidden]")) return true;
+  return false;
+}
+
+function getControlLabelText(form, ctrl) {
+  let labelEl = null;
+  if (ctrl.id && form) {
+    try {
+      const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(ctrl.id) : ctrl.id.replace(/"/g, '\\"');
+      labelEl = form.querySelector(`label[for="${escaped}"]`);
+    } catch {}
+  }
+  if (!labelEl && typeof ctrl.closest === "function") {
+    labelEl = ctrl.closest("label");
+  }
+  const raw =
+    (labelEl ? labelEl.textContent : "") ||
+    ctrl.getAttribute("aria-label") ||
+    ctrl.name ||
+    "field";
+  return raw.replace(/\*/g, "").trim() || "field";
+}
+
+function getControlErrorMessage(form, ctrl) {
+  if (isControlSkippable(ctrl)) return "";
+  const labelText = getControlLabelText(form, ctrl);
+  const tag = String(ctrl.tagName || "").toUpperCase();
+  const inputType = tag === "INPUT" ? String(ctrl.type || "text").toLowerCase() : "";
+  const isTextLike =
+    tag === "TEXTAREA" ||
+    (tag === "INPUT" && !["checkbox", "radio", "file", "number", "range", "color", "date", "time"].includes(inputType));
+
+  if (ctrl.required && isTextLike && !String(ctrl.value || "").trim()) {
+    return `Please enter required field: ${labelText}.`;
+  }
+  const v = ctrl.validity;
+  if (v && !v.valid) {
+    if (v.valueMissing) return `Please enter required field: ${labelText}.`;
+    if (v.rangeUnderflow) return `${labelText} must be at least ${ctrl.min}.`;
+    if (v.rangeOverflow) return `${labelText} must be at most ${ctrl.max}.`;
+    if (v.stepMismatch) return `${labelText} must be a valid increment${ctrl.step ? ` (step ${ctrl.step})` : ""}.`;
+    if (v.tooShort) return `${labelText} must be at least ${ctrl.minLength} characters.`;
+    if (v.tooLong) return `${labelText} must be at most ${ctrl.maxLength} characters.`;
+    if (v.patternMismatch) return `${labelText} format is invalid${ctrl.title ? `: ${ctrl.title}` : ""}.`;
+    if (v.typeMismatch) return `Please enter a valid ${inputType || "value"} for ${labelText}.`;
+    if (v.badInput) return `Please enter a valid value for ${labelText}.`;
+    if (v.customError) return ctrl.validationMessage || `${labelText} is invalid.`;
+  }
+  return "";
+}
+
+function getControlErrorId(ctrl) {
+  const base = ctrl.id || ctrl.name || "field";
+  return `err-${String(base).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+}
+
+function setControlValidationError(ctrl, message) {
+  if (!ctrl) return;
+  const errId = getControlErrorId(ctrl);
+  const existingDescribedBy = String(ctrl.getAttribute("aria-describedby") || "")
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter((tok) => tok && tok !== errId);
+
+  let errEl = document.getElementById(errId);
+  if (message) {
+    ctrl.setAttribute("aria-invalid", "true");
+    if (!errEl) {
+      errEl = document.createElement("div");
+      errEl.id = errId;
+      errEl.className = "field-error";
+      const fieldWrap = typeof ctrl.closest === "function" ? ctrl.closest(".field") : null;
+      if (fieldWrap) {
+        fieldWrap.appendChild(errEl);
+      } else if (typeof ctrl.insertAdjacentElement === "function") {
+        ctrl.insertAdjacentElement("afterend", errEl);
+      }
+    }
+    errEl.textContent = message;
+    errEl.hidden = false;
+    existingDescribedBy.push(errId);
+    ctrl.setAttribute("aria-describedby", existingDescribedBy.join(" "));
+  } else {
+    ctrl.setAttribute("aria-invalid", "false");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+    if (existingDescribedBy.length > 0) {
+      ctrl.setAttribute("aria-describedby", existingDescribedBy.join(" "));
+    } else {
+      ctrl.removeAttribute("aria-describedby");
+    }
+  }
+}
+
+function clearFormValidationErrors(form) {
+  if (!form) return;
+  for (const ctrl of form.querySelectorAll("input, select, textarea")) {
+    setControlValidationError(ctrl, "");
+  }
+}
+
+function bindLiveControlValidation(form, ctrl) {
+  if (!ctrl || ctrl._boundLiveValidation) return;
+  ctrl._boundLiveValidation = true;
+  const syncLive = () => {
+    if (ctrl.getAttribute("aria-invalid") === "true") {
+      const msg = getControlErrorMessage(form, ctrl);
+      if (!msg) setControlValidationError(ctrl, "");
+      else setControlValidationError(ctrl, msg);
+    }
+  };
+  ctrl.addEventListener("input", syncLive);
+  ctrl.addEventListener("change", syncLive);
+  ctrl.addEventListener("blur", () => {
+    if (isControlSkippable(ctrl)) {
+      setControlValidationError(ctrl, "");
+      return;
+    }
+    let matchesUserInvalid = false;
+    try { matchesUserInvalid = ctrl.matches(":user-invalid"); } catch {}
+    const msg = getControlErrorMessage(form, ctrl);
+    if (msg && (matchesUserInvalid || ctrl.getAttribute("aria-invalid") === "true" || String(ctrl.value || "").length > 0)) {
+      setControlValidationError(ctrl, msg);
+    } else if (!msg) {
+      setControlValidationError(ctrl, "");
+    }
   });
 }
 
@@ -713,19 +1118,34 @@ function reportFormError(form, message) {
   showToast(message, true);
 }
 
-function validateRequiredFields(form) {
-  const requiredControls = Array.from(form.querySelectorAll("[required]"));
-  for (const ctrl of requiredControls) {
-    clearFieldErrorOnInput(ctrl);
-    if (!String(ctrl.value || "").trim()) {
-      ctrl.setAttribute("aria-invalid", "true");
-      ctrl.focus();
-      const labelEl = ctrl.id ? form.querySelector(`label[for="${ctrl.id}"]`) : null;
-      const labelText = labelEl ? labelEl.textContent.replace(/\*/g, "").trim() : ctrl.name || "field";
-      reportFormError(form, `Please enter required field: ${labelText}`);
-      return false;
+function validateFormControls(form) {
+  if (!form) return true;
+  const controls = Array.from(form.querySelectorAll("input, select, textarea"));
+  let firstInvalid = null;
+  const errors = [];
+  for (const ctrl of controls) {
+    if (isControlSkippable(ctrl)) {
+      setControlValidationError(ctrl, "");
+      continue;
     }
-    ctrl.removeAttribute("aria-invalid");
+    bindLiveControlValidation(form, ctrl);
+    const msg = getControlErrorMessage(form, ctrl);
+    if (msg) {
+      setControlValidationError(ctrl, msg);
+      errors.push(msg);
+      if (!firstInvalid) firstInvalid = ctrl;
+    } else {
+      setControlValidationError(ctrl, "");
+    }
+  }
+  if (firstInvalid) {
+    const closedDetails = typeof firstInvalid.closest === "function" ? firstInvalid.closest("details:not([open])") : null;
+    if (closedDetails) closedDetails.open = true;
+    try { firstInvalid.focus(); } catch {}
+    const summary = errors.length === 1 ? errors[0] : `${errors[0]} (${errors.length} validation issues)`;
+    announceFormError(summary);
+    reportFormError(form, summary);
+    return false;
   }
   return true;
 }
@@ -735,18 +1155,27 @@ async function executeFormSubmission(form) {
   if (!handler || form._submitting) return;
   const dlg = form && typeof form.closest === "function" ? form.closest("dialog") : null;
   if (dlg) clearDialogAlert(dlg);
-  if (!validateRequiredFields(form)) return;
+  if (!validateFormControls(form)) return;
 
   const submitBtn = form.querySelector('button[type="submit"], input[type="submit"]');
+  const wasDisabled = Boolean(submitBtn?.disabled);
   form._submitting = true;
-  if (submitBtn) submitBtn.disabled = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.setAttribute("aria-busy", "true");
+  }
   try {
     await handler(form);
   } catch (err) {
     reportFormError(form, err?.message || String(err));
   } finally {
     form._submitting = false;
-    if (submitBtn) submitBtn.disabled = false;
+    if (submitBtn) {
+      submitBtn.removeAttribute("aria-busy");
+      if (!wasDisabled && submitBtn.dataset.lockedDisabled !== "1") {
+        submitBtn.disabled = false;
+      }
+    }
   }
 }
 
@@ -755,6 +1184,9 @@ function registerFormHandler(formId, handler) {
   const form = document.getElementById(formId);
   if (form && !form._submitBound) {
     form._submitBound = true;
+    for (const ctrl of form.querySelectorAll("input, select, textarea")) {
+      bindLiveControlValidation(form, ctrl);
+    }
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       executeFormSubmission(form);
@@ -876,12 +1308,16 @@ function renderEmptyWelcomeCard() {
     inp.id = id;
     inp.name = name;
     inp.placeholder = placeholder;
-    if (required) inp.required = true;
+    if (required) {
+      inp.required = true;
+      inp.setAttribute("aria-invalid", "false");
+    }
     if (isIdentifier) {
       inp.setAttribute("autocorrect", "off");
       inp.setAttribute("autocapitalize", "none");
       inp.spellcheck = false;
     }
+    bindLiveControlValidation(form, inp);
     wrap.append(lbl, inp);
     return wrap;
   };
@@ -893,12 +1329,12 @@ function renderEmptyWelcomeCard() {
   );
 
   const actions = document.createElement("div");
-  actions.style.cssText = "display:flex;gap:8px;align-items:center;margin-top:10px";
+  actions.className = "cluster mt-sm";
   const btnSubmit = document.createElement("button");
   btnSubmit.type = "submit";
   btnSubmit.id = "btn-empty-init";
   btnSubmit.className = "primary";
-  btnSubmit.textContent = "+ Initialize Project";
+  setButtonContent(btnSubmit, "+", "Initialize Project");
   actions.appendChild(btnSubmit);
   form.appendChild(actions);
 
@@ -935,6 +1371,21 @@ const editorSync = {
   memIndex: { dirty: false, baseline: null, remoteChanged: false },
   acctMem: { dirty: false, baseline: null, remoteChanged: false }
 };
+const dirtyForms = new Set();
+
+function syncSettingsStickyBar() {
+  const bar = document.getElementById("settings-sticky-bar");
+  if (bar) {
+    bar.hidden = !dirtyForms.has("form-settings");
+  }
+}
+
+function setSettingsDirty(isDirty) {
+  editorSync.settings.dirty = Boolean(isDirty);
+  if (isDirty) dirtyForms.add("form-settings");
+  else dirtyForms.delete("form-settings");
+  syncSettingsStickyBar();
+}
 
 function resetAllEditorSyncState() {
   for (const key of Object.keys(editorSync)) {
@@ -942,6 +1393,8 @@ function resetAllEditorSyncState() {
     editorSync[key].baseline = null;
     editorSync[key].remoteChanged = false;
   }
+  dirtyForms.clear();
+  syncSettingsStickyBar();
   for (const id of [
     "banner-settings-conflict",
     "banner-mem-inst-conflict",
@@ -977,8 +1430,6 @@ function computeSettingsBaseline(cfg) {
     dispatchMatchTtlSeconds: cfg.orchestration?.dispatchMatchTtlSeconds ?? 300,
     requireApprovalBeforeSpawn: cfg.orchestration?.requireApprovalBeforeSpawn !== false,
     autoSpawnSwarmMonitor: cfg.orchestration?.autoSpawnSwarmMonitor === true,
-    instructions: cfg.instructions || "",
-    useAccountMemory: Boolean(cfg.memory?.useAccountMemory),
     maxIndexLines: cfg.memory?.maxIndexLines ?? 200,
     maxIndexChars: cfg.memory?.maxIndexChars ?? 16000,
     autoPinLibraryTokenThreshold: cfg.memory?.autoPinLibraryTokenThreshold ?? 15000,
@@ -1450,8 +1901,7 @@ function appendSwarmWorkerBadgeGroup(badgeGroup, t) {
   if (!t) return;
   if (String(t.thread_id || "").startsWith("swarm-")) {
     const helperBadge = document.createElement("span");
-    helperBadge.className = "badge";
-    helperBadge.style.borderStyle = "dashed";
+    helperBadge.className = "badge swarm-helper";
     helperBadge.textContent = "Worker Helper";
     badgeGroup.appendChild(helperBadge);
   }
@@ -1483,11 +1933,13 @@ function appendSwarmWorkerBadgeGroup(badgeGroup, t) {
 
 function appendSwarmWorkerActionButtons(container, t) {
   if (!isLiveSwarmWorker(t)) return;
+  const targetName = t.swarm_member_name ? `@${t.swarm_member_name}` : t.title;
   if (t.swarm_state === "waiting") {
     const btnModel = document.createElement("button");
     btnModel.type = "button";
     btnModel.className = "small";
-    btnModel.textContent = "⇄ Model";
+    btnModel.setAttribute("aria-label", `Switch model for ${targetName}`);
+    setButtonContent(btnModel, "⇄", "Model");
     btnModel.addEventListener("click", () => openSwitchModelDialog(t));
     container.appendChild(btnModel);
   }
@@ -1495,7 +1947,8 @@ function appendSwarmWorkerActionButtons(container, t) {
     const btnKill = document.createElement("button");
     btnKill.type = "button";
     btnKill.className = "danger small";
-    btnKill.textContent = "✕ Kill Worker";
+    btnKill.setAttribute("aria-label", `Kill worker ${targetName}`);
+    setButtonContent(btnKill, "✕", "Kill Worker");
     btnKill.addEventListener("click", () => openKillWorkerDialog(t));
     container.appendChild(btnKill);
   }
@@ -1518,7 +1971,7 @@ async function loadThreadSwarmBoard(threadId, opts = {}) {
     return;
   }
   if (list.childElementCount === 0) {
-    const loading = document.createElement("div");
+    const loading = document.createElement("li");
     loading.className = "muted";
     loading.textContent = "Loading Swarm board messages…";
     list.replaceChildren(loading);
@@ -1543,27 +1996,31 @@ async function loadThreadSwarmBoard(threadId, opts = {}) {
     list.dataset.msgSig = nextSig;
     list.replaceChildren();
     if (res?.unsupportedReason) {
-      const note = document.createElement("div");
+      const note = document.createElement("li");
       note.className = "muted";
       note.textContent = `Swarm board unavailable (${res.unsupportedReason}).`;
       list.appendChild(note);
       return;
     }
     if (msgs.length === 0) {
-      const empty = document.createElement("div");
+      const empty = document.createElement("li");
       empty.className = "muted";
       empty.textContent = "No Swarm board messages recorded for this worker yet.";
       list.appendChild(empty);
       return;
     }
     for (const m of msgs) {
-      const item = document.createElement("div");
+      const item = document.createElement("li");
       item.className = "td-board-msg";
       const hdr = document.createElement("div");
       hdr.className = "muted mono";
-      hdr.textContent = `#${m.seq} • ${m.agent || "member"} • ${m.time || ""}`;
+      hdr.appendChild(document.createTextNode(`#${m.seq} • ${m.agent || "member"}`));
+      if (m.time) {
+        hdr.appendChild(document.createTextNode(" • "));
+        hdr.appendChild(formatTimestampEl(m.time));
+      }
       const txt = document.createElement("div");
-      txt.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere;margin-top:2px";
+      txt.className = "pre-wrap break-anywhere mt-xs";
       txt.textContent = String(m.text || "");
       item.append(hdr, txt);
       list.appendChild(item);
@@ -1573,10 +2030,10 @@ async function loadThreadSwarmBoard(threadId, opts = {}) {
     if (inspectedThreadId !== threadId) return;
     setDialogAlert("dlg-thread-detail", `Could not load Swarm board: ${err.message || "error"}`, "error");
     if (list.childElementCount === 0) {
-      const errDiv = document.createElement("div");
-      errDiv.className = "muted";
-      errDiv.textContent = `Could not load Swarm board: ${err.message || "error"}`;
-      list.replaceChildren(errDiv);
+      const errItem = document.createElement("li");
+      errItem.className = "muted";
+      errItem.textContent = `Could not load Swarm board: ${err.message || "error"}`;
+      list.replaceChildren(errItem);
     }
   }
 }
@@ -1703,12 +2160,17 @@ function populateThreadDetailModal(thread, opts = {}) {
   const steerHint = document.getElementById("steer-form-hint");
   if (steerInput) steerInput.disabled = isKilledSwarm;
   if (steerBtn) steerBtn.disabled = isKilledSwarm;
+  if (steerBtn) {
+    if (isKilledSwarm) steerBtn.dataset.lockedDisabled = "1";
+    else delete steerBtn.dataset.lockedDisabled;
+  }
   if (steerHint) {
     const nextHint = isKilledSwarm
       ? `Worker @${thread.swarm_member_name} is killed and cannot be steered. Start a new thread to continue.`
       : "Dispatches to the Swarm Coordinator board, Sidecar SDK, or headless worker.";
     if (steerHint.textContent !== nextHint) steerHint.textContent = nextHint;
-    steerHint.style.color = isKilledSwarm ? "var(--ph-warn)" : "";
+    steerHint.classList.toggle("text-warn", isKilledSwarm);
+    steerHint.classList.toggle("muted", !isKilledSwarm);
   }
 
   if (isLiveRefresh) {
@@ -1749,7 +2211,7 @@ async function loadProjectSwarmBoard(opts = {}) {
     return;
   }
   if (msgBox.childElementCount === 0) {
-    const loading = document.createElement("div");
+    const loading = document.createElement("li");
     loading.className = "muted";
     loading.textContent = "Loading Swarm board & roster…";
     msgBox.replaceChildren(loading);
@@ -1781,6 +2243,7 @@ async function loadProjectSwarmBoard(opts = {}) {
       const btnAll = document.createElement("button");
       btnAll.type = "button";
       btnAll.className = swarmBoardMemberFilter === "" ? "primary small" : "small";
+      btnAll.setAttribute("aria-pressed", String(swarmBoardMemberFilter === ""));
       btnAll.textContent = `All (${members.length})`;
       btnAll.addEventListener("click", () => {
         swarmBoardMemberFilter = "";
@@ -1790,10 +2253,11 @@ async function loadProjectSwarmBoard(opts = {}) {
 
       for (const m of members) {
         const chip = document.createElement("div");
-        chip.style.cssText = "display:inline-flex;align-items:center;gap:4px;border:1px solid var(--ph-border);border-radius:6px;padding:2px 6px;background:var(--ph-surface-2)";
+        chip.className = "badge cluster-sm";
         const filterBtn = document.createElement("button");
         filterBtn.type = "button";
         filterBtn.className = swarmBoardMemberFilter === m.name ? "primary small" : "small";
+        filterBtn.setAttribute("aria-pressed", String(swarmBoardMemberFilter === m.name));
         filterBtn.textContent = `@${m.name}`;
         filterBtn.addEventListener("click", () => {
           swarmBoardMemberFilter = swarmBoardMemberFilter === m.name ? "" : m.name;
@@ -1816,7 +2280,8 @@ async function loadProjectSwarmBoard(opts = {}) {
           const chatBtn = document.createElement("button");
           chatBtn.type = "button";
           chatBtn.className = "small";
-          chatBtn.textContent = "Chat ↗";
+          chatBtn.setAttribute("aria-label", `Open chat for @${m.name}`);
+          setButtonContent(chatBtn, "↗", "Chat", true);
           chatBtn.addEventListener("click", () => openConversationInHost(m.conversation_id, `@${m.name}`));
           chip.appendChild(chatBtn);
         }
@@ -1843,21 +2308,21 @@ async function loadProjectSwarmBoard(opts = {}) {
     lastRenderedSwarmBoardMsgSig = nextMsgSig;
     msgBox.replaceChildren();
     if (data?.unsupportedReason) {
-      const note = document.createElement("div");
+      const note = document.createElement("li");
       note.className = "muted";
       note.textContent = `Swarm board unavailable (${data.unsupportedReason}).`;
       msgBox.appendChild(note);
       return;
     }
     if (!data?.active && msgs.length === 0) {
-      const empty = document.createElement("div");
+      const empty = document.createElement("li");
       empty.className = "muted";
       empty.textContent = "No active Swarm yet for this project. Run a Suggested task or open Coordinator chat to start one.";
       msgBox.appendChild(empty);
       return;
     }
     if (msgs.length === 0) {
-      const empty = document.createElement("div");
+      const empty = document.createElement("li");
       empty.className = "muted";
       empty.textContent = swarmBoardMemberFilter
         ? `No board messages matching @${swarmBoardMemberFilter}.`
@@ -1866,13 +2331,17 @@ async function loadProjectSwarmBoard(opts = {}) {
       return;
     }
     for (const msg of msgs) {
-      const item = document.createElement("div");
-      item.className = "td-board-msg";
+      const item = document.createElement("li");
+      item.className = "td-board-msg sb-msg";
       const hdr = document.createElement("div");
       hdr.className = "muted mono";
-      hdr.textContent = `#${msg.seq} • ${msg.agent || "member"} • ${msg.time || ""}`;
+      hdr.appendChild(document.createTextNode(`#${msg.seq} • ${msg.agent || "member"}`));
+      if (msg.time) {
+        hdr.appendChild(document.createTextNode(" • "));
+        hdr.appendChild(formatTimestampEl(msg.time));
+      }
       const txt = document.createElement("div");
-      txt.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere;margin-top:2px";
+      txt.className = "pre-wrap break-anywhere mt-xs";
       txt.textContent = String(msg.text || "");
       item.append(hdr, txt);
       msgBox.appendChild(item);
@@ -1887,10 +2356,10 @@ async function loadProjectSwarmBoard(opts = {}) {
       setDialogAlert(dlg, `Could not load Swarm board: ${err.message || "error"}`, "error");
     }
     if (msgBox.childElementCount === 0) {
-      const errDiv = document.createElement("div");
-      errDiv.className = "muted";
-      errDiv.textContent = `Could not load Swarm board: ${err.message || "error"}`;
-      msgBox.replaceChildren(errDiv);
+      const errItem = document.createElement("li");
+      errItem.className = "muted";
+      errItem.textContent = `Could not load Swarm board: ${err.message || "error"}`;
+      msgBox.replaceChildren(errItem);
     }
   }
 }
@@ -1910,20 +2379,25 @@ function computeSwarmStatusPill(st) {
     : (Array.isArray(sw?.pendingDispatches)
         ? sw.pendingDispatches.length
         : Number(sw?.pendingDispatches || 0));
-  if (!sw) return { hidden: true, className: "badge", text: "" };
+  if (!st?.initialized || !st?.config) {
+    return { hidden: true, className: "badge swarm-pill-btn", text: "" };
+  }
+  if (!sw) {
+    return { hidden: false, className: "badge swarm-pill-btn", text: "Swarm Board" };
+  }
   if (sw.unsupportedReason === "remote_swarm") {
-    return { hidden: false, className: "badge warn", text: "Swarm: remote (readonly)" };
+    return { hidden: false, className: "badge warn swarm-pill-btn", text: "Swarm: remote (readonly)" };
   }
   if (sw.active || (sw.counts && sw.counts.total > 0) || pd > 0) {
     const w = Number(sw.counts?.working || 0);
     const wt = Number(sw.counts?.waiting || 0);
     return {
       hidden: false,
-      className: `badge ${w > 0 ? "ok" : pd > 0 ? "warn" : ""}`,
+      className: `badge ${w > 0 ? "ok " : pd > 0 ? "warn " : ""}swarm-pill-btn`,
       text: `Swarm: ${w} working • ${wt} waiting${pd > 0 ? ` • ${pd} dispatching` : ""}`
     };
   }
-  return { hidden: true, className: "badge", text: "" };
+  return { hidden: false, className: "badge swarm-pill-btn", text: "Swarm Board" };
 }
 
 function renderTabById(tabId) {
@@ -1957,10 +2431,14 @@ function renderTabById(tabId) {
 
   dirtyTabs.delete(tabId);
   restoreFocusSnapshot(panelEl, focusSnap);
+  syncWorkingTimer();
 }
 
 function renderAll() {
   try {
+    const initialLoadingEl = document.getElementById("initial-loading");
+    if (initialLoadingEl) initialLoadingEl.hidden = true;
+
     const switcher = document.getElementById("project-switcher");
     if (switcher) {
       const showArchived = Boolean(document.getElementById("chk-show-archived")?.checked);
@@ -1997,6 +2475,8 @@ function renderAll() {
     const badge = document.getElementById("status-badge");
     const swarmPill = document.getElementById("swarm-status-pill");
     const btnSwarmBoard = document.getElementById("btn-open-swarm-board");
+    const btnOverflowSwarm = document.getElementById("btn-overflow-swarm");
+    const btnOverflowChat = document.getElementById("btn-overflow-open-chat");
     const btnPause = document.getElementById("btn-pause-resume");
     const btnStar = document.getElementById("btn-star");
     const btnOpenCoord = document.getElementById("btn-open-coordinator");
@@ -2007,13 +2487,25 @@ function renderAll() {
         badge.textContent = "No Project";
         badge.className = "badge";
       }
-      if (swarmPill) swarmPill.hidden = true;
+      if (swarmPill) {
+        swarmPill.hidden = true;
+        swarmPill.disabled = true;
+      }
       if (btnSwarmBoard) btnSwarmBoard.disabled = true;
+      if (btnOverflowSwarm) btnOverflowSwarm.disabled = true;
+      if (btnOverflowChat) btnOverflowChat.disabled = true;
       if (btnPause) btnPause.disabled = true;
-      if (btnStar) btnStar.disabled = true;
+      if (btnStar) {
+        btnStar.disabled = true;
+        btnStar.setAttribute("aria-pressed", "false");
+        btnStar.setAttribute("aria-label", "Star project");
+        setButtonContent(btnStar, "☆", "");
+      }
       if (btnOpenCoord) btnOpenCoord.disabled = true;
       if (btnRollover) btnRollover.disabled = true;
       renderEmptyWelcomeCard();
+      updateDocumentTitle();
+      syncWorkingTimer();
       return;
     }
 
@@ -2035,19 +2527,28 @@ function renderAll() {
 
     if (btnPause) {
       btnPause.disabled = false;
-      btnPause.textContent =
-        cfg.status === "archived" ? "↺ Unarchive" : cfg.status === "active" ? "Pause" : "Resume";
+      if (cfg.status === "archived") {
+        setButtonContent(btnPause, "↺", "Unarchive");
+      } else {
+        btnPause.textContent = cfg.status === "active" ? "Pause" : "Resume";
+      }
     }
     if (btnStar) {
+      const isStarred = Boolean(cfg.starred);
       btnStar.disabled = false;
-      btnStar.textContent = cfg.starred ? "★" : "☆";
+      btnStar.setAttribute("aria-pressed", String(isStarred));
+      btnStar.setAttribute("aria-label", isStarred ? "Unstar project" : "Star project");
+      setButtonContent(btnStar, isStarred ? "★" : "☆", "");
     }
     if (btnOpenCoord) btnOpenCoord.disabled = false;
     if (btnSwarmBoard) btnSwarmBoard.disabled = false;
+    if (btnOverflowSwarm) btnOverflowSwarm.disabled = false;
+    if (btnOverflowChat) btnOverflowChat.disabled = false;
     if (btnRollover) btnRollover.disabled = false;
     if (swarmPill) {
       const pillState = computeSwarmStatusPill(state);
       swarmPill.hidden = pillState.hidden;
+      swarmPill.disabled = false;
       swarmPill.className = pillState.className;
       swarmPill.textContent = pillState.text;
     }
@@ -2070,6 +2571,7 @@ function renderAll() {
       dirtyTabs.add(tid);
     }
     renderTabById(getActiveTabId());
+    updateDocumentTitle();
 
     const detailDlg = document.getElementById("dlg-thread-detail");
     if (detailDlg && detailDlg.open && inspectedThreadId) {
@@ -2080,6 +2582,7 @@ function renderAll() {
     if (swarmBoardDlg && swarmBoardDlg.open) {
       loadProjectSwarmBoard({ force: false }).catch(() => {});
     }
+    syncWorkingTimer();
   } catch (err) {
     console.error("renderAll error:", err);
   }
@@ -2104,9 +2607,9 @@ function formatThreadRoleBadge(t) {
   };
   const modeMap = {
     inherit: "Shared workspace",
-    share: "Isolated worktree",
+    share: "Isolated copy",
     branch: "Branch clone",
-    worktree: "Isolated worktree"
+    worktree: "Git worktree"
   };
   const r = roleMap[t.role] || t.role;
   const m = modeMap[t.workspace_mode] || t.workspace_mode;
@@ -2126,44 +2629,40 @@ function renderOverview(cfg, threads) {
   bannersHost.replaceChildren();
   if (cfg.status === "paused") {
     const banner = document.createElement("div");
-    banner.className = "card row-between";
-    banner.style.borderColor = "var(--ph-warn)";
-    banner.style.marginBottom = "12px";
+    banner.className = "callout-note row-between mb-md";
     const msg = document.createElement("span");
     msg.textContent = "Project is PAUSED. New turns, scheduled routines, and PR Auto-Fix watchers are frozen.";
     const bRes = document.createElement("button");
     bRes.type = "button";
     bRes.id = "btn-banner-resume";
     bRes.className = "primary small";
-    bRes.textContent = "▶ Resume Project";
-    bRes.addEventListener("click", async () => {
+    setButtonContent(bRes, "▶", "Resume Project");
+    bRes.addEventListener("click", () => withButtonBusy(bRes, async () => {
       try {
         await api("/api/projects/lifecycle", { status: "active" });
         showToast("Project resumed");
         await refreshState();
       } catch (err) { showToast(err.message, true); }
-    });
+    }));
     banner.append(msg, bRes);
     bannersHost.appendChild(banner);
   } else if (cfg.status === "archived") {
     const banner = document.createElement("div");
-    banner.className = "card row-between";
-    banner.style.borderColor = "var(--ph-err)";
-    banner.style.marginBottom = "12px";
+    banner.className = "callout-note err row-between mb-md";
     const msg = document.createElement("span");
     msg.textContent = "Project is ARCHIVED. Background workers and hooks are halted.";
     const bUnarch = document.createElement("button");
     bUnarch.type = "button";
     bUnarch.id = "btn-banner-unarchive";
     bUnarch.className = "primary small";
-    bUnarch.textContent = "↺ Unarchive Project";
-    bUnarch.addEventListener("click", async () => {
+    setButtonContent(bUnarch, "↺", "Unarchive Project");
+    bUnarch.addEventListener("click", () => withButtonBusy(bUnarch, async () => {
       try {
         await api("/api/projects/lifecycle", { status: "active" });
         showToast("Project unarchived");
         await refreshState();
       } catch (err) { showToast(err.message, true); }
-    });
+    }));
     banner.append(msg, bUnarch);
     bannersHost.appendChild(banner);
   }
@@ -2290,8 +2789,7 @@ function renderOverview(cfg, threads) {
     sumBadge.className = badgeTone ? `badge ${badgeTone}` : "badge";
     sumBadge.textContent = String(bThreads.length);
     const sumHint = document.createElement("span");
-    sumHint.className = "muted";
-    sumHint.style.cssText = "font-weight:400;font-size:11.5px;margin-inline-start:auto";
+    sumHint.className = "muted text-xs";
     sumHint.textContent = bucketHint;
     summary.append(sumLabel, sumBadge, sumHint);
     details.appendChild(summary);
@@ -2301,13 +2799,13 @@ function renderOverview(cfg, threads) {
 
     if (bucketKey === "suggested") {
       const toolbar = document.createElement("div");
-      toolbar.style.cssText = "display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap";
+      toolbar.className = "cluster-sm mb-sm";
       const bSel = document.createElement("button");
       bSel.type = "button";
       bSel.id = "btn-ov-start-selected";
       bSel.className = "primary small";
-      bSel.textContent = "▶ Run Selected";
-      bSel.addEventListener("click", async () => {
+      setButtonContent(bSel, "▶", "Run Selected");
+      bSel.addEventListener("click", () => withButtonBusy(bSel, async () => {
         if (selectedSuggestedIds.size === 0) {
           showToast("Select one or more suggested tasks first", true);
           return;
@@ -2318,29 +2816,32 @@ function renderOverview(cfg, threads) {
             threadIds: Array.from(selectedSuggestedIds)
           });
         } catch (err) { showToast(err.message, true); }
-      });
+      }));
       const bAll = document.createElement("button");
       bAll.type = "button";
       bAll.id = "btn-ov-start-all";
       bAll.className = "small";
-      bAll.textContent = "▶▶ Run All";
-      bAll.addEventListener("click", async () => {
+      setButtonContent(bAll, "▶▶", "Run All");
+      bAll.addEventListener("click", () => withButtonBusy(bAll, async () => {
         try {
           await startSuggestedBatchFromUi({ mode: "all" });
         } catch (err) { showToast(err.message, true); }
-      });
+      }));
       toolbar.append(bSel, bAll);
       body.appendChild(toolbar);
     }
 
+    const bucketList = document.createElement("ul");
+    bucketList.className = "list-reset";
+
     for (const t of bThreads) {
-      const row = document.createElement("div");
+      const row = document.createElement("li");
       row.className = String(t.thread_id || "").startsWith("swarm-") ? "thread-item swarm-helper" : "thread-item";
       const top = document.createElement("div");
       top.className = "row-between";
 
       const titleWrap = document.createElement("div");
-      titleWrap.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap";
+      titleWrap.className = "cluster-sm";
       if (bucketKey === "suggested") {
         const chk = document.createElement("input");
         chk.type = "checkbox";
@@ -2369,7 +2870,7 @@ function renderOverview(cfg, threads) {
       }
 
       const badgeGroup = document.createElement("div");
-      badgeGroup.style.cssText = "display:flex;gap:4px;align-items:center;flex-wrap:wrap";
+      badgeGroup.className = "cluster-sm";
       if (bucketKey === "ready_for_review") {
         const matchPr = prs.find((pr) => pr.thread_id === t.thread_id);
         if (matchPr) {
@@ -2405,8 +2906,7 @@ function renderOverview(cfg, threads) {
         const sec = Number.isFinite(refTs) ? Math.max(0, Math.floor((Date.now() - refTs) / 1000)) : 0;
         const repoObj = (state.repositories || []).find((r) => r.repo_id === t.repo_id);
         const workMeta = document.createElement("div");
-        workMeta.className = "muted mono";
-        workMeta.style.marginTop = "4px";
+        workMeta.className = "muted mono mt-xs";
         const timerSpan = document.createElement("span");
         if (Number.isFinite(refTs)) {
           timerSpan.setAttribute("data-working-since", String(refTs));
@@ -2416,12 +2916,16 @@ function renderOverview(cfg, threads) {
         if (repoObj?.name) workMeta.appendChild(document.createTextNode(` • Repo: ${repoObj.name}`));
         if (t.branch_name) workMeta.appendChild(document.createTextNode(` • Branch: ${t.branch_name}`));
         row.appendChild(workMeta);
+      } else if (t.updated_at) {
+        const tsMeta = document.createElement("div");
+        tsMeta.className = "muted mono text-xs mt-xs";
+        tsMeta.append(document.createTextNode("Updated "), formatTimestampEl(t.updated_at));
+        row.appendChild(tsMeta);
       }
 
       if (t.swarm_last_message || Number(t.swarm_last_seq || 0) > 0) {
         const boardSnippet = document.createElement("div");
-        boardSnippet.className = "muted mono";
-        boardSnippet.style.cssText = "margin-top:4px;overflow-wrap:anywhere";
+        boardSnippet.className = "muted mono mt-xs break-anywhere";
         boardSnippet.textContent = t.swarm_last_message
           ? `Board: ${t.swarm_last_message}`
           : `Board seq #${t.swarm_last_seq}`;
@@ -2432,8 +2936,7 @@ function renderOverview(cfg, threads) {
         const descText = t.description || t.last_summary || "";
         if (descText) {
           const desc = document.createElement("div");
-          desc.className = "muted";
-          desc.style.marginTop = "4px";
+          desc.className = "muted mt-xs";
           desc.textContent = descText;
           row.appendChild(desc);
         }
@@ -2447,21 +2950,23 @@ function renderOverview(cfg, threads) {
 
         if (isRunError) {
           const errActions = document.createElement("div");
-          errActions.style.cssText = "display:flex;gap:6px;margin-top:8px;flex-wrap:wrap";
+          errActions.className = "cluster-sm mt-sm";
           const btnRetry = document.createElement("button");
           btnRetry.type = "button";
           btnRetry.className = "primary small";
           btnRetry.setAttribute("data-focus-key", `ov-retry-${t.thread_id}`);
-          btnRetry.textContent = "↻ Retry";
-          btnRetry.addEventListener("click", async () => {
+          btnRetry.setAttribute("aria-label", `Retry ${t.title}`);
+          setButtonContent(btnRetry, "↻", "Retry");
+          btnRetry.addEventListener("click", () => withButtonBusy(btnRetry, async () => {
             try {
               await startSuggestedThreadFromUi(t, { isRetry: true });
             } catch (err) { showToast(err.message, true); }
-          });
+          }));
           const btnDismiss = document.createElement("button");
           btnDismiss.type = "button";
           btnDismiss.className = "small";
           btnDismiss.setAttribute("data-focus-key", `ov-dismiss-err-${t.thread_id}`);
+          btnDismiss.setAttribute("aria-label", `Dismiss ${t.title}`);
           btnDismiss.textContent = "Dismiss";
           btnDismiss.addEventListener("click", () => {
             openConfirmDialog({
@@ -2479,6 +2984,7 @@ function renderOverview(cfg, threads) {
           btnDet.type = "button";
           btnDet.className = "small";
           btnDet.setAttribute("data-focus-key", `ov-det-err-${t.thread_id}`);
+          btnDet.setAttribute("aria-label", `Details for ${t.title}`);
           btnDet.textContent = "Details";
           btnDet.addEventListener("click", () => openThreadDetailDialog(t));
           errActions.append(btnRetry, btnDismiss, btnDet);
@@ -2487,7 +2993,8 @@ function renderOverview(cfg, threads) {
             btnOpen.type = "button";
             btnOpen.className = "small";
             btnOpen.setAttribute("data-focus-key", `ov-chat-err-${t.thread_id}`);
-            btnOpen.textContent = "↗ Open Chat";
+            btnOpen.setAttribute("aria-label", `Open chat for ${t.title}`);
+            setButtonContent(btnOpen, "↗", "Open Chat");
             btnOpen.addEventListener("click", () => openConversationInHost(t.conversation_id, t.title));
             errActions.appendChild(btnOpen);
           }
@@ -2495,46 +3002,49 @@ function renderOverview(cfg, threads) {
           row.appendChild(errActions);
         } else {
           const replyRow = document.createElement("div");
-          replyRow.style.cssText = "display:flex;gap:6px;margin-top:8px;flex-wrap:wrap";
+          replyRow.className = "cluster-sm mt-sm";
           const inp = document.createElement("input");
           inp.type = "text";
+          inp.className = "flex-grow-min";
           inp.setAttribute("data-reply-tid", t.thread_id);
-          inp.style.flex = "1";
-          inp.style.minWidth = "160px";
           inp.placeholder = "Type answer or approval note...";
           inp.setAttribute("aria-label", `Reply to ${t.title}`);
           inp.value = draftReplies.get(t.thread_id) || "";
           inp.addEventListener("input", () => draftReplies.set(t.thread_id, inp.value));
-          inp.addEventListener("keydown", async (e) => {
-            if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
-            e.preventDefault();
-            if (!inp.value.trim()) return;
-            try { await sendThreadReplyOrSteer(t, inp.value.trim()); } catch (err) { showToast(err.message, true); }
-          });
 
           const btnReply = document.createElement("button");
           btnReply.type = "button";
           btnReply.className = "primary small";
           btnReply.setAttribute("data-focus-key", `ov-reply-${t.thread_id}`);
+          btnReply.setAttribute("aria-label", `Send reply to ${t.title}`);
           btnReply.textContent = "Reply";
-          btnReply.addEventListener("click", async () => {
+          const doSendReply = () => withButtonBusy(btnReply, async () => {
             if (!inp.value.trim()) { inp.focus(); return; }
             try { await sendThreadReplyOrSteer(t, inp.value.trim()); } catch (err) { showToast(err.message, true); }
           });
+          inp.addEventListener("keydown", (e) => {
+            if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+            if (!inp.value.trim()) return;
+            doSendReply();
+          });
+          btnReply.addEventListener("click", doSendReply);
 
           const btnApprove = document.createElement("button");
           btnApprove.type = "button";
           btnApprove.className = "small";
           btnApprove.setAttribute("data-focus-key", `ov-approve-${t.thread_id}`);
-          btnApprove.textContent = "✓ Approve";
-          btnApprove.addEventListener("click", async () => {
+          btnApprove.setAttribute("aria-label", `Approve ${t.title}`);
+          setButtonContent(btnApprove, "✓", "Approve");
+          btnApprove.addEventListener("click", () => withButtonBusy(btnApprove, async () => {
             try { await sendThreadReplyOrSteer(t, "Approved. Please proceed."); } catch (err) { showToast(err.message, true); }
-          });
+          }));
 
           const btnDet = document.createElement("button");
           btnDet.type = "button";
           btnDet.className = "small";
           btnDet.setAttribute("data-focus-key", `ov-det-wait-${t.thread_id}`);
+          btnDet.setAttribute("aria-label", `Details for ${t.title}`);
           btnDet.textContent = "Details";
           btnDet.addEventListener("click", () => openThreadDetailDialog(t));
 
@@ -2544,7 +3054,8 @@ function renderOverview(cfg, threads) {
             btnOpen.type = "button";
             btnOpen.className = "small";
             btnOpen.setAttribute("data-focus-key", `ov-chat-wait-${t.thread_id}`);
-            btnOpen.textContent = "↗ Open Chat";
+            btnOpen.setAttribute("aria-label", `Open chat for ${t.title}`);
+            setButtonContent(btnOpen, "↗", "Open Chat");
             btnOpen.addEventListener("click", () => openConversationInHost(t.conversation_id, t.title));
             replyRow.appendChild(btnOpen);
           }
@@ -2565,28 +3076,29 @@ function renderOverview(cfg, threads) {
         const descText = t.last_summary || t.description || "";
         if (descText) {
           const desc = document.createElement("div");
-          desc.className = "muted";
-          desc.style.marginTop = "4px";
+          desc.className = "muted mt-xs";
           desc.textContent = descText;
           row.appendChild(desc);
         }
         const actions = document.createElement("div");
-        actions.style.cssText = "display:flex;gap:6px;margin-top:6px;flex-wrap:wrap";
+        actions.className = "cluster-sm mt-sm";
         if (bucketKey === "suggested") {
           const btnStart = document.createElement("button");
           btnStart.type = "button";
           btnStart.className = "primary small";
           btnStart.setAttribute("data-focus-key", `ov-start-${t.thread_id}`);
-          btnStart.textContent = "▶ Run";
-          btnStart.addEventListener("click", async () => {
+          btnStart.setAttribute("aria-label", `Run ${t.title}`);
+          setButtonContent(btnStart, "▶", "Run");
+          btnStart.addEventListener("click", () => withButtonBusy(btnStart, async () => {
             try {
               await startSuggestedThreadFromUi(t);
             } catch (err) { showToast(err.message, true); }
-          });
+          }));
           const btnDismiss = document.createElement("button");
           btnDismiss.type = "button";
           btnDismiss.className = "small";
           btnDismiss.setAttribute("data-focus-key", `ov-dismiss-sug-${t.thread_id}`);
+          btnDismiss.setAttribute("aria-label", `Dismiss ${t.title}`);
           btnDismiss.textContent = "Dismiss";
           btnDismiss.addEventListener("click", () => {
             openConfirmDialog({
@@ -2606,7 +3118,8 @@ function renderOverview(cfg, threads) {
           btnInt.type = "button";
           btnInt.className = "danger small";
           btnInt.setAttribute("data-focus-key", `ov-interrupt-${t.thread_id}`);
-          btnInt.textContent = "⏸ Interrupt";
+          btnInt.setAttribute("aria-label", `Interrupt ${t.title}`);
+          setButtonContent(btnInt, "⏸", "Interrupt");
           btnInt.addEventListener("click", () => {
             openConfirmDialog({
               title: "Interrupt Running Thread",
@@ -2627,6 +3140,7 @@ function renderOverview(cfg, threads) {
           btnDet.type = "button";
           btnDet.className = "small";
           btnDet.setAttribute("data-focus-key", `ov-det-${t.thread_id}`);
+          btnDet.setAttribute("aria-label", `Details for ${t.title}`);
           btnDet.textContent = "Details";
           btnDet.addEventListener("click", () => openThreadDetailDialog(t));
           actions.appendChild(btnDet);
@@ -2637,7 +3151,8 @@ function renderOverview(cfg, threads) {
           btnOpen.type = "button";
           btnOpen.className = "small";
           btnOpen.setAttribute("data-focus-key", `ov-chat-${t.thread_id}`);
-          btnOpen.textContent = "↗ Open Chat";
+          btnOpen.setAttribute("aria-label", `Open chat for ${t.title}`);
+          setButtonContent(btnOpen, "↗", "Open Chat");
           btnOpen.addEventListener("click", () => openConversationInHost(t.conversation_id, t.title));
           actions.appendChild(btnOpen);
         }
@@ -2649,21 +3164,23 @@ function renderOverview(cfg, threads) {
           btnRes.type = "button";
           btnRes.className = "small";
           btnRes.setAttribute("data-focus-key", `ov-resolve-${t.thread_id}`);
-          btnRes.textContent = "✓ Mark Resolved";
-          btnRes.addEventListener("click", async () => {
+          btnRes.setAttribute("aria-label", `Mark ${t.title} resolved`);
+          setButtonContent(btnRes, "✓", "Mark Resolved");
+          btnRes.addEventListener("click", () => withButtonBusy(btnRes, async () => {
             try {
               await api("/api/threads/action", { action: "update", threadId: t.thread_id, uiBucket: "resolved" });
               await refreshState();
             } catch (err) { showToast(err.message, true); }
-          });
+          }));
           actions.appendChild(btnRes);
         }
         row.appendChild(actions);
       }
 
-      body.appendChild(row);
+      bucketList.appendChild(row);
     }
 
+    body.appendChild(bucketList);
     details.appendChild(body);
     nodes.push(details);
   }
@@ -2683,17 +3200,20 @@ function renderOverview(cfg, threads) {
     const ccCard = document.createElement("div");
     ccCard.className = "card";
     const ch = document.createElement("h3");
-    ch.className = "card-title";
-    ch.style.marginBottom = "8px";
+    ch.className = "card-title mb-sm";
     ch.textContent = "Archived Coordinator Sessions";
     ccCard.appendChild(ch);
+    const ccList = document.createElement("ul");
+    ccList.className = "list-reset";
     for (const c of completedCoords) {
-      const item = document.createElement("div");
-      item.className = "muted mono";
-      item.style.marginBottom = "4px";
-      item.textContent = `${c.conversation_id} • ${c.archived_at}${c.summary ? ` — ${c.summary}` : ""}`;
-      ccCard.appendChild(item);
+      const item = document.createElement("li");
+      item.className = "muted mono mb-xs";
+      item.appendChild(document.createTextNode(`${c.conversation_id} • `));
+      item.appendChild(formatTimestampEl(c.archived_at));
+      if (c.summary) item.appendChild(document.createTextNode(` — ${c.summary}`));
+      ccList.appendChild(item);
     }
+    ccCard.appendChild(ccList);
     ccHost.appendChild(ccCard);
   }
 }
@@ -2730,23 +3250,23 @@ function renderThreads(threads) {
   });
 
   if (filtered.length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted";
-    p.textContent = "No threads match the active filters.";
-    list.appendChild(p);
+    const emptyItem = document.createElement("li");
+    emptyItem.className = "muted";
+    emptyItem.textContent = "No threads match the active filters.";
+    list.appendChild(emptyItem);
     return;
   }
 
   const repoById = new Map(repos.map((r) => [r.repo_id, r.name]));
   for (const t of filtered) {
-    const el = document.createElement("div");
+    const el = document.createElement("li");
     el.className = String(t.thread_id || "").startsWith("swarm-") ? "thread-item swarm-helper" : "thread-item";
     const head = document.createElement("div");
     head.className = "row-between";
     const title = document.createElement("strong");
     title.textContent = t.title;
     const badgesWrap = document.createElement("div");
-    badgesWrap.style.cssText = "display:flex;gap:4px;align-items:center;flex-wrap:wrap";
+    badgesWrap.className = "cluster-sm";
     appendSwarmWorkerBadgeGroup(badgesWrap, t);
     const badge = document.createElement("span");
     badge.className = `badge ${t.ui_bucket === "working" ? "ok" : t.ui_bucket === "waiting_on_you" ? "warn" : ""}`;
@@ -2755,22 +3275,25 @@ function renderThreads(threads) {
     head.append(title, badgesWrap);
 
     const desc = document.createElement("div");
-    desc.className = "muted";
-    desc.style.marginTop = "4px";
+    desc.className = "muted mt-xs";
     desc.textContent = t.blocking_question || t.last_summary || t.description;
 
     const meta = document.createElement("div");
-    meta.className = "muted mono";
-    meta.style.marginTop = "4px";
+    meta.className = "muted mono mt-xs";
     const repoLabel = t.repo_id && repoById.has(t.repo_id) ? ` | Repo: ${repoById.get(t.repo_id)}` : "";
-    meta.textContent = `ID: ${t.thread_id} | Mode: ${t.workspace_mode}${repoLabel}${t.branch_name ? ` | Branch: ${t.branch_name}` : ""}`;
+    meta.appendChild(document.createTextNode(
+      `ID: ${t.thread_id} | Mode: ${t.workspace_mode}${repoLabel}${t.branch_name ? ` | Branch: ${t.branch_name}` : ""}`
+    ));
+    if (t.updated_at) {
+      meta.appendChild(document.createTextNode(" | Updated "));
+      meta.appendChild(formatTimestampEl(t.updated_at));
+    }
 
     el.append(head, desc, meta);
 
     if (t.swarm_last_message || Number(t.swarm_last_seq || 0) > 0) {
       const bLine = document.createElement("div");
-      bLine.className = "muted mono";
-      bLine.style.cssText = "margin-top:4px;overflow-wrap:anywhere";
+      bLine.className = "muted mono mt-xs break-anywhere";
       bLine.textContent = t.swarm_last_message
         ? `Board: ${t.swarm_last_message}`
         : `Board seq #${t.swarm_last_seq}`;
@@ -2780,25 +3303,25 @@ function renderThreads(threads) {
     if (Array.isArray(t.live_telemetry) && t.live_telemetry.length > 0) {
       const lastEvt = t.live_telemetry[t.live_telemetry.length - 1];
       const tel = document.createElement("div");
-      tel.className = "muted mono";
-      tel.style.marginTop = "4px";
+      tel.className = "muted mono mt-xs";
       tel.textContent = `Latest activity: [${lastEvt.type}] ${lastEvt.tool || lastEvt.text || ""}`;
       el.appendChild(tel);
     }
 
     const bar = document.createElement("div");
-    bar.style.cssText = "display:flex;gap:6px;margin-top:8px;flex-wrap:wrap";
+    bar.className = "cluster-sm mt-sm";
     if (t.ui_bucket === "suggested") {
       const b1 = document.createElement("button");
       b1.type = "button";
       b1.className = "primary small";
       b1.setAttribute("data-focus-key", `th-start-${t.thread_id}`);
-      b1.textContent = "▶ Start";
-      b1.addEventListener("click", async () => {
+      b1.setAttribute("aria-label", `Run ${t.title}`);
+      setButtonContent(b1, "▶", "Start");
+      b1.addEventListener("click", () => withButtonBusy(b1, async () => {
         try {
           await startSuggestedThreadFromUi(t);
         } catch (e) { showToast(e.message, true); }
-      });
+      }));
       bar.appendChild(b1);
     }
     if (t.ui_bucket === "working") {
@@ -2806,7 +3329,8 @@ function renderThreads(threads) {
       bInt.type = "button";
       bInt.className = "danger small";
       bInt.setAttribute("data-focus-key", `th-interrupt-${t.thread_id}`);
-      bInt.textContent = "⏸ Interrupt";
+      bInt.setAttribute("aria-label", `Interrupt ${t.title}`);
+      setButtonContent(bInt, "⏸", "Interrupt");
       bInt.addEventListener("click", () => {
         openConfirmDialog({
           title: "Interrupt Running Thread",
@@ -2826,7 +3350,8 @@ function renderThreads(threads) {
       bOpen.type = "button";
       bOpen.className = "small";
       bOpen.setAttribute("data-focus-key", `th-chat-${t.thread_id}`);
-      bOpen.textContent = "↗ Open Thread";
+      bOpen.setAttribute("aria-label", `Open chat for ${t.title}`);
+      setButtonContent(bOpen, "↗", "Open Thread");
       bOpen.addEventListener("click", () => openConversationInHost(t.conversation_id, t.title));
       bar.appendChild(bOpen);
     }
@@ -2834,6 +3359,7 @@ function renderThreads(threads) {
     bInspect.type = "button";
     bInspect.className = "small";
     bInspect.setAttribute("data-focus-key", `th-inspect-${t.thread_id}`);
+    bInspect.setAttribute("aria-label", `Inspect and steer ${t.title}`);
     bInspect.textContent = "Inspect / Steer";
     bInspect.addEventListener("click", () => openThreadDetailDialog(t));
     bar.appendChild(bInspect);
@@ -2845,13 +3371,14 @@ function renderThreads(threads) {
       bRes.type = "button";
       bRes.className = "small";
       bRes.setAttribute("data-focus-key", `th-resolve-${t.thread_id}`);
-      bRes.textContent = "✓ Mark Resolved";
-      bRes.addEventListener("click", async () => {
+      bRes.setAttribute("aria-label", `Mark ${t.title} resolved`);
+      setButtonContent(bRes, "✓", "Mark Resolved");
+      bRes.addEventListener("click", () => withButtonBusy(bRes, async () => {
         try {
           await api("/api/threads/action", { action: "update", threadId: t.thread_id, uiBucket: "resolved" });
           await refreshState();
         } catch (e) { showToast(e.message, true); }
-      });
+      }));
       bar.appendChild(bRes);
     }
     el.appendChild(bar);
@@ -2887,18 +3414,18 @@ function renderLibrary(lib) {
   const list = document.getElementById("library-items-list");
   list.replaceChildren();
   if (items.length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted";
-    p.textContent = "No assets in this category yet.";
-    list.appendChild(p);
+    const emptyItem = document.createElement("li");
+    emptyItem.className = "muted";
+    emptyItem.textContent = "No assets in this category yet.";
+    list.appendChild(emptyItem);
     return;
   }
   for (const item of items) {
-    const div = document.createElement("div");
-    div.className = "lib-item row-between";
+    const li = document.createElement("li");
+    li.className = "lib-item row-between";
     const left = document.createElement("div");
     const titleRow = document.createElement("div");
-    titleRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap";
+    titleRow.className = "cluster-sm";
     const st = document.createElement("strong");
     st.textContent = item.title;
     titleRow.appendChild(st);
@@ -2916,17 +3443,18 @@ function renderLibrary(lib) {
     const btnPrev = document.createElement("button");
     btnPrev.type = "button";
     btnPrev.className = "small";
+    btnPrev.setAttribute("aria-label", `Preview ${item.title}`);
     btnPrev.textContent = "Preview";
-    btnPrev.addEventListener("click", async () => {
+    btnPrev.addEventListener("click", () => withButtonBusy(btnPrev, async () => {
       try {
         const p = await api(`/api/library/preview?relPath=${encodeURIComponent(item.rel_path)}`);
         document.getElementById("dlg-prev-title").textContent = item.title;
         document.getElementById("dlg-prev-code").textContent = p.content;
         openDialog("dlg-preview");
       } catch (e) { showToast(e.message, true); }
-    });
-    div.append(left, btnPrev);
-    list.appendChild(div);
+    }));
+    li.append(left, btnPrev);
+    list.appendChild(li);
   }
 }
 
@@ -2940,25 +3468,38 @@ function updateMemInstructionsHints(text) {
   }
   const ed = document.getElementById("mem-instructions-editor");
   if (ed) {
-    if (len > 16000) ed.setAttribute("aria-invalid", "true");
-    else ed.removeAttribute("aria-invalid");
+    ed.setAttribute("aria-invalid", len > 16000 ? "true" : "false");
   }
   const hint = document.getElementById("mem-inst-lint-hint");
   if (hint) {
     if (len > 16000) {
-      hint.style.color = "var(--ph-err)";
+      hint.className = "text-xs mt-xs text-danger";
       hint.textContent = `Exceeds 16,000-char Tier-1 injection limit by ${(len - 16000).toLocaleString()} chars — save will be rejected.`;
     } else if (len > 8000) {
-      hint.style.color = "var(--ph-warn)";
+      hint.className = "text-xs mt-xs text-warn";
       hint.textContent = `Large instruction block (${len.toLocaleString()} / 16,000 chars) — consider moving detailed notes to MEMORY.md topic files.`;
     } else if (len > 0) {
-      hint.style.color = "var(--ph-muted)";
+      hint.className = "text-xs mt-xs text-muted";
       hint.textContent = `Healthy size (${len.toLocaleString()} / 16,000 chars) — injected concisely on every turn.`;
     } else {
-      hint.style.color = "var(--ph-muted)";
+      hint.className = "text-xs mt-xs text-muted";
       hint.textContent = "Optional standing rules (<= 16,000 chars) injected at Tier 1.";
     }
   }
+}
+
+function updateMemoryIndexMeter(lineCount, charCount, cfg) {
+  const meter = document.getElementById("mem-meter");
+  if (!meter) return;
+  const maxLines = Math.max(1, Number(cfg?.memory?.maxIndexLines) || 200);
+  const maxChars = Math.max(1, Number(cfg?.memory?.maxIndexChars) || 16000);
+  const lines = Math.max(0, Number(lineCount) || 0);
+  const chars = Math.max(0, Number(charCount) || 0);
+  meter.textContent = `${lines}/${maxLines} lines • ${chars.toLocaleString()}/${maxChars.toLocaleString()} chars`;
+  const isErr = lines > maxLines || chars > maxChars;
+  const isWarn = !isErr && (lines >= maxLines * 0.85 || chars >= maxChars * 0.85);
+  const toneClasses = isErr ? "err memory-meter-err" : isWarn ? "warn memory-meter-warn" : "ok memory-meter-ok";
+  meter.className = `badge ${toneClasses}`;
 }
 
 function renderMemory(mem, cfg) {
@@ -3014,9 +3555,13 @@ function renderMemory(mem, cfg) {
     }
   );
 
-  const meter = document.getElementById("mem-meter");
-  meter.textContent = `${mem.lineCount}/${cfg.memory.maxIndexLines} lines • ${mem.charCount}/${cfg.memory.maxIndexChars} chars`;
-  meter.className = `badge ${mem.lineCount > 180 ? "warn" : "ok"}`;
+  if (editor && (editorSync.memIndex.dirty || document.activeElement === editor)) {
+    const curVal = editor.value || "";
+    const curLines = curVal ? curVal.split(/\r?\n/).length : 0;
+    updateMemoryIndexMeter(curLines, curVal.length, cfg);
+  } else {
+    updateMemoryIndexMeter(mem.lineCount, mem.charCount, cfg);
+  }
 
   const acctEl = document.getElementById("acct-mem-editor");
   const incomingAcct = String(state.accountMemoryContent || "");
@@ -3055,10 +3600,10 @@ function renderMemory(mem, cfg) {
   const tList = document.getElementById("memory-topics-list");
   tList.replaceChildren();
   if ((mem.topics || []).length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted";
-    p.textContent = "No topic files yet.";
-    tList.appendChild(p);
+    const emptyItem = document.createElement("li");
+    emptyItem.className = "muted";
+    emptyItem.textContent = "No topic files yet.";
+    tList.appendChild(emptyItem);
     return;
   }
   for (const t of mem.topics) {
@@ -3066,18 +3611,12 @@ function renderMemory(mem, cfg) {
     const summaryMatch = raw.match(/^>\s*Summary:\s*(.+)$/m);
     const byThreadMatch = raw.match(/^>\s*Updated-By-Thread:\s*(.+)$/m);
     const updatedAtMatch = raw.match(/^>\s*Updated-At:\s*(.+)$/m);
-    const provenanceText = byThreadMatch
-      ? `Updated by thread ${byThreadMatch[1].trim()}`
-      : updatedAtMatch
-        ? `Updated ${updatedAtMatch[1].trim()}`
-        : "";
 
-    const row = document.createElement("div");
+    const row = document.createElement("li");
     row.className = "lib-item row-between";
     const info = document.createElement("div");
     const name = document.createElement("span");
-    name.className = "mono";
-    name.style.fontWeight = "600";
+    name.className = "mono font-semibold";
     name.textContent = `topics/${t.filename}`;
     info.appendChild(name);
     if (summaryMatch) {
@@ -3086,19 +3625,28 @@ function renderMemory(mem, cfg) {
       sumEl.textContent = summaryMatch[1].trim();
       info.appendChild(sumEl);
     }
-    if (provenanceText) {
+    if (byThreadMatch || updatedAtMatch) {
       const provEl = document.createElement("div");
       provEl.className = "muted mono";
-      provEl.textContent = provenanceText;
+      if (byThreadMatch) {
+        provEl.appendChild(document.createTextNode(`Updated by thread ${byThreadMatch[1].trim()}`));
+        if (updatedAtMatch) {
+          provEl.appendChild(document.createTextNode(" • "));
+          provEl.appendChild(formatTimestampEl(updatedAtMatch[1].trim()));
+        }
+      } else if (updatedAtMatch) {
+        provEl.append(document.createTextNode("Updated "), formatTimestampEl(updatedAtMatch[1].trim()));
+      }
       info.appendChild(provEl);
     }
 
     const btns = document.createElement("div");
-    btns.style.cssText = "display:flex;gap:6px";
+    btns.className = "cluster-sm";
     const bView = document.createElement("button");
     bView.type = "button";
     bView.className = "small";
     bView.setAttribute("data-focus-key", `topic-view-${t.slug}`);
+    bView.setAttribute("aria-label", `View ${t.filename}`);
     bView.textContent = "View";
     bView.addEventListener("click", () => {
       document.getElementById("dlg-prev-title").textContent = t.filename;
@@ -3109,6 +3657,7 @@ function renderMemory(mem, cfg) {
     bDel.type = "button";
     bDel.className = "danger small";
     bDel.setAttribute("data-focus-key", `topic-del-${t.slug}`);
+    bDel.setAttribute("aria-label", `Delete ${t.filename}`);
     bDel.textContent = "Delete";
     bDel.addEventListener("click", () => {
       openConfirmDialog({
@@ -3132,15 +3681,15 @@ function renderRepositoriesList(rEl, repos) {
   if (!rEl) return;
   rEl.replaceChildren();
   if (!repos || repos.length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted";
-    p.textContent = "No Git repositories bound yet.";
-    rEl.appendChild(p);
+    const emptyItem = document.createElement("li");
+    emptyItem.className = "muted";
+    emptyItem.textContent = "No Git repositories bound yet.";
+    rEl.appendChild(emptyItem);
     return;
   }
   const prefix = rEl.id || "repos";
   for (const r of repos) {
-    const row = document.createElement("div");
+    const row = document.createElement("li");
     row.className = "lib-item row-between";
     const info = document.createElement("div");
     const st = document.createElement("strong");
@@ -3154,6 +3703,7 @@ function renderRepositoriesList(rEl, repos) {
     bUnbind.type = "button";
     bUnbind.className = "danger small";
     bUnbind.setAttribute("data-focus-key", `${prefix}-unbind-${r.repo_id}`);
+    bUnbind.setAttribute("aria-label", `Unbind ${r.name}`);
     bUnbind.textContent = "Unbind";
     bUnbind.addEventListener("click", () => {
       openConfirmDialog({
@@ -3178,21 +3728,21 @@ function renderPrs(repos, prs) {
   const list = document.getElementById("prs-list");
   list.replaceChildren();
   if (prs.length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted";
-    p.textContent = "No Pull Requests tracked yet. Worker Threads register PRs via update_thread_state.";
-    list.appendChild(p);
+    const emptyItem = document.createElement("li");
+    emptyItem.className = "muted";
+    emptyItem.textContent = "No Pull Requests tracked yet. Worker Threads register PRs via update_thread_state.";
+    list.appendChild(emptyItem);
     return;
   }
   prs.forEach((pr, idx) => {
-    const card = document.createElement("div");
+    const card = document.createElement("li");
     card.className = "pr-item";
     const top = document.createElement("div");
     top.className = "row-between";
     const st = document.createElement("strong");
     st.textContent = `#${pr.pr_number} ${pr.title}`;
     const badges = document.createElement("div");
-    badges.style.cssText = "display:flex;gap:4px;align-items:center;flex-wrap:wrap";
+    badges.className = "cluster-sm";
     const rankBadge = document.createElement("span");
     rankBadge.className = "badge";
     rankBadge.textContent = `Merge #${pr.merge_order_rank || idx + 1}`;
@@ -3209,47 +3759,50 @@ function renderPrs(repos, prs) {
     top.append(st, badges);
 
     const bottom = document.createElement("div");
-    bottom.className = "row-between";
-    bottom.style.marginTop = "6px";
+    bottom.className = "row-between mt-sm";
     const branch = document.createElement("span");
     branch.className = "muted mono";
     branch.textContent = `${pr.head_branch} → ${pr.base_branch} (Auto-Fix strikes: ${pr.autofix_attempts}/3)`;
 
     const controls = document.createElement("div");
-    controls.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap";
+    controls.className = "cluster";
 
     const bUp = document.createElement("button");
     bUp.type = "button";
-    bUp.className = "small";
-    bUp.textContent = "↑";
-    bUp.title = "Move earlier in merge order";
+    bUp.className = "small icon-btn";
+    setButtonContent(bUp, "↑", "");
+    bUp.setAttribute("aria-label", `Move PR #${pr.pr_number} up in merge order`);
+    bUp.title = `Move PR #${pr.pr_number} up in merge order`;
     bUp.disabled = idx === 0;
-    bUp.addEventListener("click", async () => {
+    if (idx === 0) bUp.dataset.lockedDisabled = "1";
+    bUp.addEventListener("click", () => withButtonBusy(bUp, async () => {
       const ids = prs.map((x) => x.pr_id);
       [ids[idx - 1], ids[idx]] = [ids[idx], ids[idx - 1]];
       try {
         await api("/api/prs/reorder", { orderedPrIds: ids });
         await refreshState();
       } catch (e) { showToast(e.message, true); }
-    });
+    }));
 
     const bDown = document.createElement("button");
     bDown.type = "button";
-    bDown.className = "small";
-    bDown.textContent = "↓";
-    bDown.title = "Move later in merge order";
+    bDown.className = "small icon-btn";
+    setButtonContent(bDown, "↓", "");
+    bDown.setAttribute("aria-label", `Move PR #${pr.pr_number} down in merge order`);
+    bDown.title = `Move PR #${pr.pr_number} down in merge order`;
     bDown.disabled = idx === prs.length - 1;
-    bDown.addEventListener("click", async () => {
+    if (idx === prs.length - 1) bDown.dataset.lockedDisabled = "1";
+    bDown.addEventListener("click", () => withButtonBusy(bDown, async () => {
       const ids = prs.map((x) => x.pr_id);
       [ids[idx], ids[idx + 1]] = [ids[idx + 1], ids[idx]];
       try {
         await api("/api/prs/reorder", { orderedPrIds: ids });
         await refreshState();
       } catch (e) { showToast(e.message, true); }
-    });
+    }));
 
     const chkWrap = document.createElement("div");
-    chkWrap.style.cssText = "display:flex;align-items:center;gap:5px;font-size:12px";
+    chkWrap.className = "inline-check text-xs";
     const chk = document.createElement("input");
     chk.type = "checkbox";
     chk.id = `pr-af-${pr.pr_id}`;
@@ -3278,13 +3831,13 @@ function renderDiagnosticsSections(diagnostics) {
     pList.replaceChildren();
     const plugins = diagnostics?.plugins || [];
     if (plugins.length === 0) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "No plugins discovered.";
-      pList.appendChild(p);
+      const emptyItem = document.createElement("li");
+      emptyItem.className = "muted";
+      emptyItem.textContent = "No plugins discovered.";
+      pList.appendChild(emptyItem);
     } else {
       for (const pl of plugins) {
-        const row = document.createElement("div");
+        const row = document.createElement("li");
         row.className = "lib-item row-between";
         const info = document.createElement("div");
         const title = document.createElement("strong");
@@ -3297,13 +3850,12 @@ function renderDiagnosticsSections(diagnostics) {
           info.appendChild(sub);
         }
         if (pl.customizationUri && String(pl.customizationUri).startsWith("customization://")) {
-          const uriLink = document.createElement("a");
-          uriLink.className = "mono";
-          uriLink.href = pl.customizationUri;
-          uriLink.textContent = pl.customizationUri;
-          uriLink.style.cssText = "display:inline-block;margin-top:2px;color:var(--ph-accent);text-decoration:underline;cursor:pointer";
-          uriLink.addEventListener("click", async (ev) => {
-            ev.preventDefault();
+          const uriBtn = document.createElement("button");
+          uriBtn.type = "button";
+          uriBtn.className = "custom-copy-btn mono mt-xs";
+          uriBtn.setAttribute("aria-label", `Copy customization URI ${pl.customizationUri}`);
+          uriBtn.textContent = pl.customizationUri;
+          uriBtn.addEventListener("click", async () => {
             try {
               if (navigator.clipboard?.writeText) {
                 await navigator.clipboard.writeText(pl.customizationUri);
@@ -3313,7 +3865,7 @@ function renderDiagnosticsSections(diagnostics) {
             } catch {}
             showToast(`Open in Antigravity: ${pl.customizationUri}`);
           });
-          info.appendChild(uriLink);
+          info.appendChild(uriBtn);
         }
         const badge = document.createElement("span");
         badge.className = `badge ${pl.enabled ? "ok" : "warn"}`;
@@ -3329,10 +3881,10 @@ function renderDiagnosticsSections(diagnostics) {
     cList.replaceChildren();
     const conn = diagnostics?.connectors;
     if (!conn) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "Diagnostics unavailable.";
-      cList.appendChild(p);
+      const emptyItem = document.createElement("li");
+      emptyItem.className = "muted";
+      emptyItem.textContent = "Diagnostics unavailable.";
+      cList.appendChild(emptyItem);
     } else {
       const bs = conn.builtinSwarm;
       const rows = [
@@ -3345,7 +3897,7 @@ function renderDiagnosticsSections(diagnostics) {
         ["Plugin OAuth Accounts", conn.pluginAccounts?.ok, conn.pluginAccounts?.summary || "No OAuth account files detected"]
       ];
       for (const [label, ok, detail] of rows) {
-        const item = document.createElement("div");
+        const item = document.createElement("li");
         item.className = "lib-item row-between";
         const left = document.createElement("div");
         const st = document.createElement("strong");
@@ -3376,6 +3928,12 @@ function renderDiagnosticsSections(diagnostics) {
 }
 
 function renderSettings(cfg, routines, snapshots, diagnostics) {
+  populateModelCatalogSelects();
+  const themeSel = document.getElementById("set-theme-mode");
+  if (themeSel && document.activeElement !== themeSel) {
+    themeSel.value = getStoredThemeMode();
+  }
+
   const incomingSettingsBaseline = computeSettingsBaseline(cfg);
   const settingsDirty = editorSync.settings.dirty;
   if (!settingsDirty) {
@@ -3384,12 +3942,13 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
   } else if (editorSync.settings.baseline !== null && incomingSettingsBaseline !== editorSync.settings.baseline) {
     editorSync.settings.remoteChanged = true;
   }
+  syncSettingsStickyBar();
   renderConflictBanner(
     "banner-settings-conflict",
     "Project settings",
     editorSync.settings.dirty && editorSync.settings.remoteChanged,
     () => {
-      editorSync.settings.dirty = false;
+      setSettingsDirty(false);
       editorSync.settings.baseline = null;
       editorSync.settings.remoteChanged = false;
       if (state.config) {
@@ -3458,19 +4017,15 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
 
   const btnArch = document.getElementById("btn-archive-project");
   if (btnArch) {
-    btnArch.textContent = cfg.status === "archived" ? "↺ Unarchive Project" : "Archive Project";
+    if (cfg.status === "archived") {
+      setButtonContent(btnArch, "↺", "Unarchive Project");
+    } else {
+      btnArch.textContent = "Archive Project";
+    }
     btnArch.className = cfg.status === "archived" ? "primary small" : "danger small";
   }
 
-  // 2. Memory & Contextual RAG
-  setIfClean("set-instructions", cfg.instructions);
-  const instCounterEl = document.getElementById("inst-counter");
-  if (instCounterEl && !settingsDirty) {
-    const instLen = (cfg.instructions || "").length;
-    instCounterEl.textContent = `${instLen.toLocaleString()} / 16,000`;
-    instCounterEl.className = `badge ${instLen > 16000 ? "err" : "ok"}`;
-  }
-  setCheckIfClean("set-acct-mem", Boolean(cfg.memory?.useAccountMemory));
+  // 2. Memory & Contextual RAG (Standing Instructions & Account Memory live in Memory & Rules tab)
   setIfClean("set-max-mem-lines", cfg.memory?.maxIndexLines ?? 200);
   setIfClean("set-max-mem-chars", cfg.memory?.maxIndexChars ?? 16000);
   setIfClean("set-pin-threshold", cfg.memory?.autoPinLibraryTokenThreshold ?? 15000);
@@ -3498,12 +4053,18 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
 
   const rList = document.getElementById("routines-list");
   rList.replaceChildren();
+  if (routines.length === 0) {
+    const emptyItem = document.createElement("li");
+    emptyItem.className = "muted";
+    emptyItem.textContent = "No scheduled routines configured yet.";
+    rList.appendChild(emptyItem);
+  }
   for (const r of routines) {
-    const div = document.createElement("div");
-    div.className = "lib-item row-between";
+    const li = document.createElement("li");
+    li.className = "lib-item row-between";
     const txt = document.createElement("div");
     const titleRow = document.createElement("div");
-    titleRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap";
+    titleRow.className = "cluster-sm";
     const s = document.createElement("strong");
     s.textContent = `${r.name} (${r.cron_expr})`;
     titleRow.appendChild(s);
@@ -3521,37 +4082,42 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
     }
     const m = document.createElement("div");
     m.className = "muted mono";
-    m.textContent = `Role: ${r.target_role} • Mode: ${r.workspace_mode || "share"} • Next: ${r.enabled ? (r.next_run_at || "scheduled") : "disabled"}`;
+    m.appendChild(document.createTextNode(`Role: ${r.target_role} • Mode: ${r.workspace_mode || "share"} • Next: `));
+    if (r.enabled && r.next_run_at) {
+      m.appendChild(formatTimestampEl(r.next_run_at));
+    } else {
+      m.appendChild(document.createTextNode(r.enabled ? "scheduled" : "disabled"));
+    }
     txt.append(titleRow, m);
     if (r.last_error) {
       const errLine = document.createElement("div");
-      errLine.className = "muted";
-      errLine.style.color = "var(--ph-err)";
-      errLine.style.marginTop = "2px";
+      errLine.className = "text-danger text-xs mt-xs";
       errLine.textContent = r.last_error;
       txt.appendChild(errLine);
     }
 
     const btns = document.createElement("div");
-    btns.style.cssText = "display:flex;gap:6px;flex-wrap:wrap";
+    btns.className = "cluster-sm";
     const bRun = document.createElement("button");
     bRun.type = "button";
     bRun.className = "small";
     bRun.setAttribute("data-focus-key", `rt-run-${r.routine_id}`);
-    bRun.textContent = "▶ Run Now";
-    bRun.addEventListener("click", async () => {
+    bRun.setAttribute("aria-label", `Run ${r.name}`);
+    setButtonContent(bRun, "▶", "Run Now");
+    bRun.addEventListener("click", () => withButtonBusy(bRun, async () => {
       try {
         await api("/api/routines/run-now", { routineId: r.routine_id }, { timeoutMs: 30000 });
         showToast(`Triggered ${r.name}`);
         await refreshState();
       } catch (e) { showToast(e.message, true); }
-    });
+    }));
     const bToggle = document.createElement("button");
     bToggle.type = "button";
     bToggle.className = "small";
     bToggle.setAttribute("data-focus-key", `rt-toggle-${r.routine_id}`);
+    bToggle.setAttribute("aria-label", `${r.enabled ? "Disable" : "Enable"} ${r.name}`);
     bToggle.textContent = r.enabled ? "Disable" : "Enable";
-    bToggle.addEventListener("click", async () => {
+    bToggle.addEventListener("click", () => withButtonBusy(bToggle, async () => {
       try {
         await api("/api/routines/upsert", {
           routineId: r.routine_id,
@@ -3565,11 +4131,12 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
         showToast(r.enabled ? `Disabled ${r.name}` : `Enabled ${r.name}`);
         await refreshState();
       } catch (e) { showToast(e.message, true); }
-    });
+    }));
     const bEdit = document.createElement("button");
     bEdit.type = "button";
     bEdit.className = "small";
     bEdit.setAttribute("data-focus-key", `rt-edit-${r.routine_id}`);
+    bEdit.setAttribute("aria-label", `Edit ${r.name}`);
     bEdit.textContent = "Edit";
     bEdit.addEventListener("click", () => {
       document.getElementById("dlg-rt-title").textContent = "Edit Scheduled Cron Routine";
@@ -3586,6 +4153,7 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
     bDel.type = "button";
     bDel.className = "danger small";
     bDel.setAttribute("data-focus-key", `rt-del-${r.routine_id}`);
+    bDel.setAttribute("aria-label", `Delete ${r.name}`);
     bDel.textContent = "Delete";
     bDel.addEventListener("click", () => {
       openConfirmDialog({
@@ -3600,8 +4168,8 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
       });
     });
     btns.append(bRun, bToggle, bEdit, bDel);
-    div.append(txt, btns);
-    rList.appendChild(div);
+    li.append(txt, btns);
+    rList.appendChild(li);
   }
 
   // 6. Sharing, RBAC & Point-in-Time Snapshots
@@ -3617,7 +4185,7 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
   const members = Array.isArray(cfg.sharing?.members) ? cfg.sharing.members : [];
   for (let idx = 0; idx < members.length; idx++) {
     const mem = members[idx];
-    const row = document.createElement("div");
+    const row = document.createElement("li");
     row.className = "lib-item row-between";
     const left = document.createElement("span");
     left.className = "mono";
@@ -3628,6 +4196,7 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
       bRem.type = "button";
       bRem.className = "danger small";
       bRem.setAttribute("data-focus-key", `mem-rem-${mem.principal}`);
+      bRem.setAttribute("aria-label", `Remove member ${mem.principal}`);
       bRem.textContent = "Remove";
       bRem.addEventListener("click", () => {
         openConfirmDialog({
@@ -3662,17 +4231,17 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
   const sList = document.getElementById("snapshots-list");
   sList.replaceChildren();
   if (visibleSnaps.length === 0) {
-    const p = document.createElement("p");
-    p.className = "muted";
-    p.textContent = feedOnly ? "No snapshots published to the feed yet." : "No snapshots created yet.";
-    sList.appendChild(p);
+    const emptyItem = document.createElement("li");
+    emptyItem.className = "muted";
+    emptyItem.textContent = feedOnly ? "No snapshots published to the feed yet." : "No snapshots created yet.";
+    sList.appendChild(emptyItem);
   }
   for (const s of visibleSnaps) {
-    const div = document.createElement("div");
-    div.className = "lib-item row-between";
+    const li = document.createElement("li");
+    li.className = "lib-item row-between";
     const info = document.createElement("div");
     const titleRow = document.createElement("div");
-    titleRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap";
+    titleRow.className = "cluster-sm";
     const st = document.createElement("strong");
     st.textContent = s.title;
     titleRow.appendChild(st);
@@ -3684,17 +4253,22 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
     }
     const meta = document.createElement("div");
     meta.className = "muted mono";
-    meta.textContent = `Cutoff step #${s.max_step_index} • ${s.created_at}`;
+    meta.appendChild(document.createTextNode(`Cutoff step #${s.max_step_index}`));
+    if (s.created_at) {
+      meta.appendChild(document.createTextNode(" • "));
+      meta.appendChild(formatTimestampEl(s.created_at));
+    }
     info.append(titleRow, meta);
 
     const btns = document.createElement("div");
-    btns.style.cssText = "display:flex;gap:6px;flex-wrap:wrap";
+    btns.className = "cluster-sm";
     const bPrev = document.createElement("button");
     bPrev.type = "button";
     bPrev.className = "small";
     bPrev.setAttribute("data-focus-key", `snap-prev-${s.snapshot_id}`);
+    bPrev.setAttribute("aria-label", `Preview ${s.title}`);
     bPrev.textContent = "Preview";
-    bPrev.addEventListener("click", async () => {
+    bPrev.addEventListener("click", () => withButtonBusy(bPrev, async () => {
       try {
         const prev = await api(`/api/snapshots/preview?snapshotId=${encodeURIComponent(s.snapshot_id)}`);
         document.getElementById("dlg-prev-title").textContent = prev.title || s.title;
@@ -3708,25 +4282,27 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
         document.getElementById("dlg-prev-code").textContent = textLines.join("\n\n");
         openDialog("dlg-preview");
       } catch (e) { showToast(e.message, true); }
-    });
+    }));
 
     const bUpd = document.createElement("button");
     bUpd.type = "button";
     bUpd.className = "small";
     bUpd.setAttribute("data-focus-key", `snap-upd-${s.snapshot_id}`);
-    bUpd.textContent = "↻ Update Cutoff";
-    bUpd.addEventListener("click", async () => {
+    bUpd.setAttribute("aria-label", `Update cutoff for ${s.title}`);
+    setButtonContent(bUpd, "↻", "Update Cutoff");
+    bUpd.addEventListener("click", () => withButtonBusy(bUpd, async () => {
       try {
         const updated = await api("/api/snapshots/update", { snapshotId: s.snapshot_id });
         showToast(`Refreshed snapshot cutoff to step #${updated.maxStepIndex}`);
         await refreshState();
       } catch (e) { showToast(e.message, true); }
-    });
+    }));
 
     const bRev = document.createElement("button");
     bRev.type = "button";
     bRev.className = "danger small";
     bRev.setAttribute("data-focus-key", `snap-rev-${s.snapshot_id}`);
+    bRev.setAttribute("aria-label", `Revoke snapshot ${s.snapshot_id}`);
     bRev.textContent = "Revoke";
     bRev.addEventListener("click", () => {
       openConfirmDialog({
@@ -3742,8 +4318,8 @@ function renderSettings(cfg, routines, snapshots, diagnostics) {
     });
 
     btns.append(bPrev, bUpd, bRev);
-    div.append(info, btns);
-    sList.appendChild(div);
+    li.append(info, btns);
+    sList.appendChild(li);
   }
 }
 
@@ -3784,28 +4360,30 @@ registerFormHandler("form-inline-goal", async () => {
   syncGoalSaveVisibility();
 });
 
-onId("btn-star", "click", async () => {
+onId("btn-star", "click", (e) => withButtonBusy(e.currentTarget, async () => {
   if (!state.config) return;
   try {
     await api("/api/projects/lifecycle", { starred: !state.config.starred });
     await refreshState();
   } catch (err) { showToast(err.message, true); }
-});
+}));
 
-async function toggleProjectPauseResume() {
+async function toggleProjectPauseResume(btn) {
   if (!state.config) return;
-  const wasArchived = state.config.status === "archived";
-  const next = state.config.status === "active" ? "paused" : "active";
-  try {
-    await api("/api/projects/lifecycle", { status: next });
-    showToast(wasArchived ? "Project unarchived" : `Project ${next}`);
-    await refreshState();
-  } catch (err) { showToast(err.message, true); }
+  await withButtonBusy(btn, async () => {
+    const wasArchived = state.config.status === "archived";
+    const next = state.config.status === "active" ? "paused" : "active";
+    try {
+      await api("/api/projects/lifecycle", { status: next });
+      showToast(wasArchived ? "Project unarchived" : `Project ${next}`);
+      await refreshState();
+    } catch (err) { showToast(err.message, true); }
+  });
 }
-onId("btn-pause-resume", "click", toggleProjectPauseResume);
-onId("btn-set-pause-resume", "click", toggleProjectPauseResume);
+onId("btn-pause-resume", "click", (e) => toggleProjectPauseResume(e.currentTarget));
+onId("btn-set-pause-resume", "click", (e) => toggleProjectPauseResume(e.currentTarget));
 
-onId("btn-td-wt-status", "click", async () => {
+onId("btn-td-wt-status", "click", (e) => withButtonBusy(e.currentTarget, async () => {
   const tid = document.getElementById("steer-thread-id")?.value;
   if (!tid) return;
   clearDialogAlert("dlg-thread-detail");
@@ -3835,7 +4413,7 @@ onId("btn-td-wt-status", "click", async () => {
   } catch (err) {
     setDialogAlert("dlg-thread-detail", err.message || String(err), "error");
   }
-});
+}));
 
 onId("btn-td-wt-cleanup", "click", () => {
   const tid = document.getElementById("steer-thread-id")?.value;
@@ -3862,7 +4440,7 @@ onId("btn-td-wt-cleanup", "click", () => {
   });
 });
 
-onId("btn-archive-project", "click", async () => {
+onId("btn-archive-project", "click", async (e) => {
   if (!state.config) return;
   const next = state.config.status === "archived" ? "active" : "archived";
   if (next === "archived") {
@@ -3879,28 +4457,49 @@ onId("btn-archive-project", "click", async () => {
     });
     return;
   }
-  try {
-    await api("/api/projects/lifecycle", { status: "active" });
-    showToast("Project unarchived");
-    await refreshState();
-  } catch (err) { showToast(err.message, true); }
+  await withButtonBusy(e.currentTarget, async () => {
+    try {
+      await api("/api/projects/lifecycle", { status: "active" });
+      showToast("Project unarchived");
+      await refreshState();
+    } catch (err) { showToast(err.message, true); }
+  });
 });
+
+function closeTopbarOverflowMenu() {
+  const menu = document.getElementById("topbar-overflow-menu");
+  if (menu && typeof menu.hidePopover === "function") {
+    try { menu.hidePopover(); } catch {}
+  }
+}
 
 onId("btn-new-project", "click", openNewProjectDialog);
+onId("btn-refresh", "click", (e) => withButtonBusy(e.currentTarget, () => refreshState(false)));
 
-onId("btn-open-coordinator", "click", openCoordinatorChat);
+onId("btn-open-coordinator", "click", (e) => withButtonBusy(e.currentTarget, openCoordinatorChat));
 onId("btn-open-swarm-board", "click", openSwarmBoardModal);
 onId("swarm-status-pill", "click", openSwarmBoardModal);
-onId("swarm-status-pill", "keydown", (e) => {
-  if (e.key === "Enter" || e.key === " ") {
-    e.preventDefault();
-    openSwarmBoardModal();
-  }
+
+onId("btn-overflow-new-project", "click", () => {
+  closeTopbarOverflowMenu();
+  openNewProjectDialog();
 });
-onId("btn-sb-refresh", "click", () => {
-  loadProjectSwarmBoard({ force: true, scrollToBottom: true }).catch(() => {});
+onId("btn-overflow-open-chat", "click", (e) => {
+  closeTopbarOverflowMenu();
+  return withButtonBusy(e.currentTarget, openCoordinatorChat);
 });
-onId("btn-sb-focus-coord", "click", openCoordinatorChat);
+onId("btn-overflow-refresh", "click", (e) => {
+  closeTopbarOverflowMenu();
+  return withButtonBusy(e.currentTarget, () => refreshState(false));
+});
+onId("btn-overflow-swarm", "click", () => {
+  closeTopbarOverflowMenu();
+  openSwarmBoardModal();
+});
+onId("btn-sb-refresh", "click", (e) => withButtonBusy(e.currentTarget, async () => {
+  await loadProjectSwarmBoard({ force: true, scrollToBottom: true }).catch(() => {});
+}));
+onId("btn-sb-focus-coord", "click", (e) => withButtonBusy(e.currentTarget, openCoordinatorChat));
 
 onId("btn-rollover-coordinator", "click", () => {
   if (!state.config) return;
@@ -3971,9 +4570,9 @@ onId("btn-td-open-conv", "click", () => {
   if (t?.conversation_id) openConversationInHost(t.conversation_id, t.title);
 });
 
-onId("btn-td-refresh-board", "click", () => {
-  if (inspectedThreadId) loadThreadSwarmBoard(inspectedThreadId, { force: true }).catch(() => {});
-});
+onId("btn-td-refresh-board", "click", (e) => withButtonBusy(e.currentTarget, async () => {
+  if (inspectedThreadId) await loadThreadSwarmBoard(inspectedThreadId, { force: true }).catch(() => {});
+}));
 
 registerFormHandler("form-switch-model", async () => {
   const threadId = document.getElementById("sm-thread-id").value;
@@ -4031,11 +4630,11 @@ for (const fid of ["filter-bucket", "filter-repo", "filter-role", "filter-mode"]
   onId(fid, "change", () => renderThreads(state.threads || []));
 }
 
-onId("btn-start-all", "click", async () => {
+onId("btn-start-all", "click", (e) => withButtonBusy(e.currentTarget, async () => {
   try {
     await startSuggestedBatchFromUi({ mode: "all" });
   } catch (err) { showToast(err.message, true); }
-});
+}));
 
 function populateProposeRepoSelect() {
   const sel = document.getElementById("pt-repo");
@@ -4143,15 +4742,21 @@ async function traverseDropEntry(entry, outFiles) {
 }
 
 const dropzone = document.getElementById("upload-dropzone");
-const fileInput = document.getElementById("file-input");
+const fileInput = document.getElementById("lib-file-input") || document.getElementById("file-input");
+const uploadPickBtn = document.getElementById("btn-upload-pick");
+if (uploadPickBtn && fileInput) {
+  uploadPickBtn.addEventListener("click", () => fileInput.click());
+}
 if (dropzone && fileInput) {
-  dropzone.addEventListener("click", () => fileInput.click());
-  dropzone.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      fileInput.click();
-    }
-  });
+  if (!uploadPickBtn) {
+    dropzone.addEventListener("click", () => fileInput.click());
+    dropzone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        fileInput.click();
+      }
+    });
+  }
   dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
   dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
   dropzone.addEventListener("drop", async (e) => {
@@ -4177,36 +4782,97 @@ if (dropzone && fileInput) {
   });
 }
 
+async function uploadLibraryFileStream(file, meta) {
+  const buildHeaders = () => {
+    const headers = {
+      "Content-Type": "application/octet-stream",
+      "X-Filename": encodeURIComponent(meta.filename),
+      "X-Relative-Path": encodeURIComponent(meta.relativePath),
+      "X-Mime-Type": encodeURIComponent(meta.mimeType),
+      "X-Source-Type": encodeURIComponent(meta.sourceType || "upload"),
+      "X-Category": encodeURIComponent(meta.category || "input"),
+      "X-Allow-Large-Local": meta.allowLargeLocal ? "1" : "0"
+    };
+    if (sidecarToken) headers["X-Sidecar-Token"] = sidecarToken;
+    if (state.workspacePath) headers["X-Workspace-Path"] = encodeURIComponent(state.workspacePath);
+    if (state.activeProjectId) headers["X-Project-Id"] = encodeURIComponent(state.activeProjectId);
+    return headers;
+  };
+  const doUpload = () =>
+    fetchWithTimeout(
+      apiUrl("/api/library/upload"),
+      {
+        method: "POST",
+        headers: buildHeaders(),
+        body: file,
+        cache: "no-store"
+      },
+      120000
+    );
+  let res = await doUpload();
+  if (res.status === 401) {
+    const refreshed = await refreshSidecarToken();
+    if (refreshed) res = await doUpload();
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
 async function handleFiles(fileList) {
   if (!fileList || fileList.length === 0) return;
   const allowLargeLocal = Boolean(document.getElementById("chk-allow-large-local")?.checked);
-  for (const item of fileList) {
-    const file = item && item.file ? item.file : item;
-    if (!file) continue;
-    const relName = String((item && item.relativePath) || file.webkitRelativePath || file.name || "").replace(/^\/+/, "");
-    try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let binary = "";
-      for (let i = 0; i < bytes.byteLength; i += 8192) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  const items = Array.from(fileList)
+    .map((item) => {
+      const file = item && item.file ? item.file : item;
+      if (!file) return null;
+      const relName = String((item && item.relativePath) || file.webkitRelativePath || file.name || "").replace(/^\/+/, "");
+      return {
+        file,
+        filename: relName || file.name,
+        relativePath: relName || file.name,
+        mimeType: file.type || "application/octet-stream"
+      };
+    })
+    .filter(Boolean);
+  if (items.length === 0) return;
+
+  const progressWrap = document.getElementById("upload-progress-wrap");
+  const progressBar = document.getElementById("upload-progress-bar");
+  const progressText = document.getElementById("upload-progress-text");
+  if (progressWrap) progressWrap.hidden = false;
+  if (progressBar) {
+    progressBar.max = items.length;
+    progressBar.value = 0;
+  }
+
+  try {
+    for (let i = 0; i < items.length; i++) {
+      const entry = items[i];
+      if (progressText) {
+        progressText.textContent = `Uploading ${i + 1} of ${items.length}: ${entry.filename}…`;
       }
-      await api(
-        "/api/library/upload",
-        {
-          filename: relName || file.name,
-          relativePath: relName || undefined,
-          base64Content: btoa(binary),
+      try {
+        await uploadLibraryFileStream(entry.file, {
+          filename: entry.filename,
+          relativePath: entry.relativePath,
+          mimeType: entry.mimeType,
           category: "input",
           sourceType: "upload",
           allowLargeLocal
-        },
-        { timeoutMs: 120000 }
-      );
-      showToast(`Ingested ${relName || file.name}`);
-    } catch (err) {
-      showToast(err.message, true);
+        });
+        showToast(`Ingested ${entry.filename}`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+      if (progressBar) progressBar.value = i + 1;
     }
+  } finally {
+    if (progressWrap) progressWrap.hidden = true;
+    if (progressBar) progressBar.value = 0;
+    if (progressText) progressText.textContent = "";
   }
   await refreshState();
 }
@@ -4231,15 +4897,18 @@ registerFormHandler("form-ingest-path", async () => {
 
 onId("filter-lib-category", "change", () => renderLibrary(state.library));
 
-async function triggerLibraryReindex() {
-  try {
-    await api("/api/library/reindex", {}, { timeoutMs: 120000 });
-    showToast("Background re-indexing started");
-    await refreshState();
-  } catch (err) { showToast(err.message, true); }
+async function triggerLibraryReindex(btn) {
+  await withButtonBusy(btn, async () => {
+    try {
+      await api("/api/library/reindex", {}, { timeoutMs: 120000 });
+      showToast("Background re-indexing started");
+      await refreshState();
+    } catch (err) { showToast(err.message, true); }
+  });
 }
-onId("btn-reindex", "click", triggerLibraryReindex);
-onId("btn-set-reindex", "click", triggerLibraryReindex);
+onId("btn-reindex", "click", (e) => triggerLibraryReindex(e.currentTarget));
+onId("btn-lib-reindex", "click", (e) => triggerLibraryReindex(e.currentTarget));
+onId("btn-set-reindex", "click", (e) => triggerLibraryReindex(e.currentTarget));
 
 registerFormHandler("form-rag-search", async () => {
   const q = document.getElementById("rag-query").value.trim();
@@ -4252,29 +4921,29 @@ registerFormHandler("form-rag-search", async () => {
     categoryFilter: cat !== "all" ? cat : null,
     topK: 6
   });
-  const modeLine = document.createElement("div");
-  modeLine.className = "muted mono";
-  modeLine.style.marginBottom = "6px";
+  const modeLine = document.createElement("li");
+  modeLine.className = "muted mono mb-xs";
   modeLine.textContent = `Mode: ${res.retrievalMode} • Hits: ${res.results.length}`;
   box.appendChild(modeLine);
 
   for (const hit of res.results) {
-    const card = document.createElement("div");
+    const card = document.createElement("li");
     card.className = "lib-item";
     const top = document.createElement("div");
     top.className = "row-between";
     const t = document.createElement("strong");
     t.textContent = `${hit.title} (L${hit.startLine}-L${hit.endLine})`;
     const right = document.createElement("div");
-    right.style.cssText = "display:flex;gap:6px;align-items:center;flex-wrap:wrap";
+    right.className = "cluster-sm";
     const sc = document.createElement("span");
     sc.className = "badge";
     sc.textContent = `RRF ${hit.rrfScore} (BM25 #${hit.bm25Rank || "-"}, Vec #${hit.vectorRank || "-"})`;
     const bPrevHit = document.createElement("button");
     bPrevHit.type = "button";
     bPrevHit.className = "small";
+    bPrevHit.setAttribute("aria-label", `Preview ${hit.title} lines ${hit.startLine} to ${hit.endLine}`);
     bPrevHit.textContent = `Preview L${hit.startLine}–L${hit.endLine}`;
-    bPrevHit.addEventListener("click", async () => {
+    bPrevHit.addEventListener("click", () => withButtonBusy(bPrevHit, async () => {
       try {
         const p = await api(`/api/library/preview?relPath=${encodeURIComponent(hit.relativePath)}`);
         const lines = String(p.content || "").split(/\r?\n/);
@@ -4289,14 +4958,13 @@ registerFormHandler("form-rag-search", async () => {
         document.getElementById("dlg-prev-code").textContent = numbered.join("\n");
         openDialog("dlg-preview");
       } catch (err) { showToast(err.message, true); }
-    });
+    }));
     right.append(sc, bPrevHit);
     top.append(t, right);
 
     if (hit.contextPrefix) {
       const ctx = document.createElement("div");
-      ctx.className = "muted mono";
-      ctx.style.marginTop = "4px";
+      ctx.className = "muted mono mt-xs";
       ctx.textContent = hit.contextPrefix;
       card.append(top, ctx);
     } else {
@@ -4304,9 +4972,24 @@ registerFormHandler("form-rag-search", async () => {
     }
 
     const sn = document.createElement("div");
-    sn.className = "mono";
-    sn.style.marginTop = "4px";
-    renderSafeSnippet(sn, hit.snippet.slice(0, 260));
+    sn.className = "mono mt-xs line-clamp-3";
+    if (Array.isArray(hit.snippetSpans) && hit.snippetSpans.length > 0) {
+      const codeEl = document.createElement("code");
+      for (const seg of hit.snippetSpans) {
+        const segText = String(seg?.text ?? "");
+        if (!segText) continue;
+        if (seg.highlight) {
+          const mark = document.createElement("mark");
+          mark.textContent = segText;
+          codeEl.appendChild(mark);
+        } else {
+          codeEl.appendChild(document.createTextNode(segText));
+        }
+      }
+      sn.replaceChildren(codeEl);
+    } else {
+      renderSafeSnippet(sn, hit.snippet);
+    }
     card.appendChild(sn);
     box.appendChild(card);
   }
@@ -4317,8 +5000,11 @@ onId("mem-instructions-editor", "input", (e) => {
   updateMemInstructionsHints(e.target.value);
 });
 
-onId("mem-index-editor", "input", () => {
+onId("mem-index-editor", "input", (e) => {
   editorSync.memIndex.dirty = true;
+  const val = String(e.target?.value || "");
+  const lines = val ? val.split(/\r?\n/).length : 0;
+  updateMemoryIndexMeter(lines, val.length, state.config);
 });
 
 onId("acct-mem-editor", "input", () => {
@@ -4342,7 +5028,7 @@ onId("mem-toggle-acct-mem", "change", async (e) => {
   }
 });
 
-onId("btn-save-mem-instructions", "click", async () => {
+onId("btn-save-mem-instructions", "click", (e) => withButtonBusy(e.currentTarget, async () => {
   try {
     const val = document.getElementById("mem-instructions-editor").value;
     await api("/api/settings/update", { instructions: val });
@@ -4353,19 +5039,22 @@ onId("btn-save-mem-instructions", "click", async () => {
     showToast("Standing instructions saved");
     await refreshState();
   } catch (err) { showToast(err.message, true); }
-});
+}));
 
-async function triggerMemoryConsolidate() {
-  try {
-    const out = await api("/api/memory/consolidate", {});
-    showToast(`Consolidated memory: removed ${out.removedSlugs?.length || 0} duplicate/empty topic(s)`);
-    await refreshState();
-  } catch (err) { showToast(err.message, true); }
+async function triggerMemoryConsolidate(btn) {
+  await withButtonBusy(btn, async () => {
+    try {
+      const out = await api("/api/memory/consolidate", {});
+      showToast(`Consolidated memory: removed ${out.removedSlugs?.length || 0} duplicate/empty topic(s)`);
+      await refreshState();
+    } catch (err) { showToast(err.message, true); }
+  });
 }
-onId("btn-consolidate-mem", "click", triggerMemoryConsolidate);
-onId("btn-set-consolidate-mem", "click", triggerMemoryConsolidate);
+onId("btn-consolidate-mem", "click", (e) => triggerMemoryConsolidate(e.currentTarget));
+onId("btn-mem-consolidate", "click", (e) => triggerMemoryConsolidate(e.currentTarget));
+onId("btn-set-consolidate-mem", "click", (e) => triggerMemoryConsolidate(e.currentTarget));
 
-onId("btn-save-mem-index", "click", async () => {
+onId("btn-save-mem-index", "click", (e) => withButtonBusy(e.currentTarget, async () => {
   try {
     const val = document.getElementById("mem-index-editor").value;
     await api("/api/memory/save-index", { content: val });
@@ -4376,9 +5065,9 @@ onId("btn-save-mem-index", "click", async () => {
     showToast("MEMORY.md saved");
     await refreshState();
   } catch (err) { showToast(err.message, true); }
-});
+}));
 
-onId("btn-save-acct-mem", "click", async () => {
+onId("btn-save-acct-mem", "click", (e) => withButtonBusy(e.currentTarget, async () => {
   try {
     const val = document.getElementById("acct-mem-editor").value;
     await api("/api/memory/save-account", { content: val });
@@ -4389,7 +5078,7 @@ onId("btn-save-acct-mem", "click", async () => {
     showToast("ACCOUNT_MEMORY.md saved");
     await refreshState();
   } catch (err) { showToast(err.message, true); }
-});
+}));
 
 onId("btn-new-topic", "click", () => {
   openDialog("dlg-topic");
@@ -4433,33 +5122,57 @@ registerFormHandler("form-bind-repo", async () => {
   await refreshState();
 });
 
-onId("btn-sync-prs", "click", async () => {
+onId("btn-sync-prs", "click", (e) => withButtonBusy(e.currentTarget, async () => {
   try {
     await api("/api/prs/sync", { triggerAutoFix: false }, { timeoutMs: 30000 });
     showToast("Synced PRs via gh");
     await refreshState();
   } catch (err) { showToast(err.message, true); }
+}));
+
+const themeModeEl = document.getElementById("set-theme-mode");
+if (themeModeEl) {
+  themeModeEl.value = getStoredThemeMode();
+  themeModeEl.addEventListener("change", (e) => {
+    const nextMode = e.target.value;
+    const normalized = nextMode === "light" || nextMode === "dark" ? nextMode : "system";
+    try {
+      localStorage.setItem(THEME_MODE_STORAGE_KEY, normalized);
+    } catch {}
+    applyThemeMode(normalized);
+  });
+}
+
+onId("btn-goto-memory-tab", "click", () => {
+  const memTab = document.getElementById("tab-memory");
+  if (memTab) selectTab(memTab);
 });
 
 const settingsFormEl = document.getElementById("form-settings");
 if (settingsFormEl) {
   const markSettingsDirty = (e) => {
     const target = e.target;
-    if (!target || target.id === "chk-show-archived") return;
+    if (!target || target.id === "chk-show-archived" || target.id === "set-theme-mode") return;
     if (target.tagName !== "INPUT" && target.tagName !== "TEXTAREA" && target.tagName !== "SELECT") return;
-    editorSync.settings.dirty = true;
+    setSettingsDirty(true);
   };
   settingsFormEl.addEventListener("input", markSettingsDirty);
   settingsFormEl.addEventListener("change", markSettingsDirty);
 }
 
-onId("set-instructions", "input", (e) => {
-  const len = e.target.value.length;
-  const badge = document.getElementById("inst-counter");
-  if (badge) {
-    badge.textContent = `${len.toLocaleString()} / 16,000`;
-    badge.className = `badge ${len > 16000 ? "err" : "ok"}`;
+onId("btn-settings-sticky-save", "click", (e) => withButtonBusy(e.currentTarget, async () => {
+  if (settingsFormEl) await executeFormSubmission(settingsFormEl);
+}));
+
+onId("btn-settings-sticky-reset", "click", () => {
+  setSettingsDirty(false);
+  editorSync.settings.baseline = null;
+  editorSync.settings.remoteChanged = false;
+  if (settingsFormEl) clearFormValidationErrors(settingsFormEl);
+  if (state.config) {
+    renderSettings(state.config, state.routines || [], state.snapshots || [], state.diagnostics || null);
   }
+  showToast("Reverted unsaved settings changes");
 });
 
 function parseEnvVarsText(rawText) {
@@ -4511,7 +5224,6 @@ registerFormHandler("form-settings", async () => {
   await api("/api/settings/update", {
     name: document.getElementById("set-name").value.trim(),
     goal: document.getElementById("set-goal").value.trim(),
-    instructions: document.getElementById("set-instructions").value,
     models: {
       coordinatorModel: document.getElementById("set-coordinator-model").value,
       defaultThreadModel: document.getElementById("set-default-model").value,
@@ -4529,7 +5241,6 @@ registerFormHandler("form-settings", async () => {
       autoSpawnSwarmMonitor: Boolean(document.getElementById("set-auto-swarm-monitor")?.checked)
     },
     memory: {
-      useAccountMemory: document.getElementById("set-acct-mem").checked,
       maxIndexLines: Number(document.getElementById("set-max-mem-lines").value) || 200,
       maxIndexChars: Number(document.getElementById("set-max-mem-chars")?.value) || 16000,
       autoPinLibraryTokenThreshold: Number(document.getElementById("set-pin-threshold").value) || 15000,
@@ -4546,7 +5257,7 @@ registerFormHandler("form-settings", async () => {
       secretRefs
     }
   });
-  editorSync.settings.dirty = false;
+  setSettingsDirty(false);
   editorSync.settings.baseline = null;
   editorSync.settings.remoteChanged = false;
   renderConflictBanner("banner-settings-conflict", "Project settings", false, () => {});
@@ -4554,16 +5265,20 @@ registerFormHandler("form-settings", async () => {
   await refreshState();
 });
 
-onId("btn-refresh-diagnostics", "click", async () => {
-  try {
-    const diag = await api("/api/diagnostics?force=1");
-    state.diagnostics = diag;
-    renderDiagnosticsSections(diag);
-    showToast("Runtime diagnostics refreshed");
-  } catch (err) { showToast(err.message, true); }
-});
+async function refreshDiagnosticsAction(btn) {
+  await withButtonBusy(btn, async () => {
+    try {
+      const diag = await api("/api/diagnostics?force=1");
+      state.diagnostics = diag;
+      renderDiagnosticsSections(diag);
+      showToast("Runtime diagnostics refreshed");
+    } catch (err) { showToast(err.message, true); }
+  });
+}
+onId("btn-refresh-diagnostics", "click", (e) => refreshDiagnosticsAction(e.currentTarget));
+onId("btn-refresh-diag", "click", (e) => refreshDiagnosticsAction(e.currentTarget));
 
-onId("btn-save-visibility", "click", async () => {
+onId("btn-save-visibility", "click", (e) => withButtonBusy(e.currentTarget, async () => {
   try {
     await api("/api/settings/update", {
       sharing: {
@@ -4574,7 +5289,7 @@ onId("btn-save-visibility", "click", async () => {
     showToast("Project visibility updated");
     await refreshState();
   } catch (err) { showToast(err.message, true); }
-});
+}));
 
 registerFormHandler("form-add-member", async () => {
   const principal = document.getElementById("mem-principal").value.trim();
@@ -4692,8 +5407,15 @@ function applySnapshotData(data) {
     lastSeenVersion = String(data.version);
   }
   checkUiAssetHotReload(data.uiAssetMtimeMs);
-  if (data.unchanged) return;
+  if (data.unchanged) {
+    if (!initialLoadSettled) {
+      initialLoadSettled = true;
+      renderAll();
+    }
+    return;
+  }
   state = data;
+  initialLoadSettled = true;
   renderAll();
 }
 
@@ -4763,11 +5485,58 @@ async function refreshState(incremental) {
   }
 }
 
-// Render immediately so the Welcome Card & buttons are interactive before any network call completes
-renderAll();
+// Conditional 1s elapsed-time ticker: runs ONLY while [data-working-since] elements are mounted & visible
+let workingTimerId = null;
+
+function stopWorkingTimer() {
+  if (workingTimerId !== null) {
+    clearInterval(workingTimerId);
+    workingTimerId = null;
+  }
+}
+
+function tickWorkingTimers() {
+  if (document.visibilityState === "hidden") {
+    stopWorkingTimer();
+    return;
+  }
+  const els = document.querySelectorAll("[data-working-since]");
+  if (els.length === 0) {
+    stopWorkingTimer();
+    return;
+  }
+  const nowMs = Date.now();
+  for (const el of els) {
+    const ts = Number(el.getAttribute("data-working-since"));
+    if (!Number.isFinite(ts)) continue;
+    const sec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+    el.textContent = `Running ${formatElapsedSeconds(sec)}`;
+  }
+}
+
+function syncWorkingTimer() {
+  if (document.visibilityState === "hidden") {
+    stopWorkingTimer();
+    return;
+  }
+  const hasWorking = document.querySelector("[data-working-since]") !== null;
+  if (hasWorking) {
+    if (workingTimerId === null) {
+      workingTimerId = setInterval(tickWorkingTimers, 1000);
+    }
+  } else {
+    stopWorkingTimer();
+  }
+}
+
+// Defer first renderAll() until initial refreshState(false) settles so #initial-loading prevents Welcome Card CLS flicker
 refreshState(false)
   .catch(() => {})
   .finally(() => {
+    if (!initialLoadSettled) {
+      initialLoadSettled = true;
+      renderAll();
+    }
     if (!sseSource) connectStateSse(pinnedUrlWs);
   });
 
@@ -4782,17 +5551,6 @@ setInterval(() => {
   refreshState(true).catch(() => {});
 }, 1500);
 
-setInterval(() => {
-  if (document.visibilityState === "hidden") return;
-  const nowMs = Date.now();
-  for (const el of document.querySelectorAll("[data-working-since]")) {
-    const ts = Number(el.getAttribute("data-working-since"));
-    if (!Number.isFinite(ts)) continue;
-    const sec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-    el.textContent = `Running ${formatElapsedSeconds(sec)}`;
-  }
-}, 1000);
-
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
     if (!sseConnected && !sseSource) {
@@ -4801,8 +5559,14 @@ document.addEventListener("visibilitychange", () => {
     if (!sseConnected) {
       refreshState(true).catch(() => {});
     }
+    tickWorkingTimers();
+    syncWorkingTimer();
+  } else {
+    stopWorkingTimer();
   }
 });
 
 window.addEventListener("beforeunload", closeStateSse);
+window.addEventListener("beforeunload", stopWorkingTimer);
 window.addEventListener("pagehide", closeStateSse);
+window.addEventListener("pagehide", stopWorkingTimer);
