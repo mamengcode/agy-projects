@@ -36,20 +36,63 @@ function createTestEnv(prefix = "agy-test-") {
     return repo;
   }
 
+  const CLEARED_HOST_ENV_KEYS = [
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_AGENTAPI_EXE",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_PROJECT_ID"
+  ];
+  const savedProcessEnv = new Map();
+
   function childEnv(extra = {}) {
-    return {
+    const env = {
       ...process.env,
+      PLUGIN_ROOT: REPO_ROOT,
       ANTIGRAVITY_APP_DATA_DIR: appData,
       AGY_PROJECTS_DATA_DIR: sharedData,
       AGY_DISABLE_ASYNC_RAG_EMBED: "1",
       ...extra
     };
+    for (const key of CLEARED_HOST_ENV_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(extra, key)) {
+        delete env[key];
+      }
+    }
+    return env;
+  }
+
+  function restoreProcessEnv() {
+    for (const [key, prev] of savedProcessEnv.entries()) {
+      if (prev === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = prev;
+      }
+    }
+    savedProcessEnv.clear();
   }
 
   function applyProcessEnv() {
-    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
-    process.env.AGY_PROJECTS_DATA_DIR = sharedData;
-    process.env.AGY_DISABLE_ASYNC_RAG_EMBED = "1";
+    const updates = {
+      PLUGIN_ROOT: REPO_ROOT,
+      ANTIGRAVITY_APP_DATA_DIR: appData,
+      AGY_PROJECTS_DATA_DIR: sharedData,
+      AGY_DISABLE_ASYNC_RAG_EMBED: "1"
+    };
+    for (const [key, value] of Object.entries(updates)) {
+      if (!savedProcessEnv.has(key)) {
+        savedProcessEnv.set(key, Object.prototype.hasOwnProperty.call(process.env, key) ? process.env[key] : undefined);
+      }
+      process.env[key] = value;
+    }
+    for (const key of CLEARED_HOST_ENV_KEYS) {
+      if (!savedProcessEnv.has(key)) {
+        savedProcessEnv.set(key, Object.prototype.hasOwnProperty.call(process.env, key) ? process.env[key] : undefined);
+      }
+      delete process.env[key];
+    }
+    return restoreProcessEnv;
   }
 
   function createFakeAgentApi(scriptBody) {
@@ -190,6 +233,7 @@ function createTestEnv(prefix = "agy-test-") {
   }
 
   async function cleanup() {
+    restoreProcessEnv();
     for (const proc of Array.from(childProcs)) {
       childProcs.delete(proc);
       if (proc.exitCode === null) {
@@ -211,6 +255,7 @@ function createTestEnv(prefix = "agy-test-") {
     makeGitRepo,
     childEnv,
     applyProcessEnv,
+    restoreProcessEnv,
     createFakeAgentApi,
     callMcp,
     callHook,

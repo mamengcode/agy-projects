@@ -557,4 +557,51 @@ test("Hook router guards (AT-01..AT-05, SessionStart, PreInvocation, PreToolUse,
     assert.equal(pausedPre.decision, "deny");
     assert.match(pausedPre.reason, /paused/i);
   });
+
+  await t.test("Turn-1 pre-bind SessionStart fast-path ({}) followed by post-bind PreInvocation full 4-tier context hydration", () => {
+    const wsRace = env.makeWorkspace("hooks-bind-race");
+    const lateCoordId = "coord-late-bind-1";
+    db.createProject({
+      name: "Late Bind Project",
+      workspacePath: wsRace,
+      goal: "Test Turn-1 bind race recovery",
+      instructions: "Follow Turn-1 recovery protocol.",
+      coordinatorConversationId: null
+    });
+
+    // Turn 1: SessionStart fires before bindCoordinatorConversationId finishes -> fast unbound {}
+    const preBindStart = env.callHook({
+      hookEventName: "SessionStart",
+      conversationId: lateCoordId,
+      workspacePaths: [wsRace]
+    });
+    assert.deepEqual(preBindStart, {});
+
+    // Bind Coordinator before Turn 2
+    db.selectProject({
+      workspacePath: wsRace,
+      bindCoordinatorConversationId: lateCoordId
+    });
+
+    // Turn 2: PreInvocation detects !hookState and hydrates full 4-tier context once
+    const postBindInv = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: lateCoordId,
+      workspacePaths: [wsRace]
+    });
+    assert.ok(Array.isArray(postBindInv.injectSteps) && postBindInv.injectSteps.length > 0);
+    const hydrated = postBindInv.injectSteps[0].systemMessage.systemMessage;
+    assert.ok(hydrated.includes("AGY PROJECT ACTIVE"));
+    assert.ok(hydrated.includes("<ProjectInstructions>"));
+    assert.ok(hydrated.includes("<ProjectMemory"));
+    assert.ok(hydrated.includes("Follow Turn-1 recovery protocol."));
+
+    // Turn 3: Subsequent PreInvocation with no changes injects nothing
+    const steadyInv = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: lateCoordId,
+      workspacePaths: [wsRace]
+    });
+    assert.deepEqual(steadyInv, {});
+  });
 });

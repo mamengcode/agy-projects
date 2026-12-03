@@ -4345,7 +4345,7 @@ function rebalanceLibraryIndexing(workspacePath, { syncEmbeddings = false, force
   return { mode, totalTokens, threshold, activeModel };
 }
 
-function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relativePath, category = "input", sourceType = "upload", title, producerThreadId, allowLargeLocal = false, syncEmbeddings = false, overwriteExisting = false }) {
+function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relativePath, mimeType: providedMimeType, category = "input", sourceType = "upload", title, producerThreadId, allowLargeLocal = false, syncEmbeddings = false, overwriteExisting = false }) {
   if (category !== "input" && category !== "output") {
     throw new Error(`Invalid category '${category}'. Must be 'input' or 'output'.`);
   }
@@ -4523,7 +4523,16 @@ function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relat
   }
 
   const baseName = path.posix.basename(targetRel);
-  const mimeType = guessMimeType(baseName);
+  const guessedMime = guessMimeType(baseName);
+  const normalizedProvidedMime = typeof providedMimeType === "string"
+    ? providedMimeType.split(";")[0].trim().toLowerCase()
+    : "";
+  const validProvidedMime = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/.test(normalizedProvidedMime)
+    ? normalizedProvidedMime
+    : "";
+  const mimeType = validProvidedMime && validProvidedMime !== "application/octet-stream"
+    ? validProvidedMime
+    : guessedMime;
   if (!inPlaceSource) {
     fs.mkdirSync(path.dirname(destAbs), { recursive: true });
     fs.writeFileSync(destAbs, rawBuf);
@@ -4629,6 +4638,168 @@ function buildSafeFtsQuery(rawQuery) {
     .slice(0, 12);
   if (terms.length === 0) return null;
   return terms.map((t) => `"${t}"*`).join(" OR ");
+}
+
+function normalizeSnippetSpans(spans) {
+  const out = [];
+  for (const seg of spans) {
+    if (!seg || typeof seg.text !== "string" || seg.text.length === 0) continue;
+    const hl = Boolean(seg.highlight);
+    if (out.length > 0 && out[out.length - 1].highlight === hl) {
+      out[out.length - 1].text += seg.text;
+    } else {
+      out.push({ text: seg.text, highlight: hl });
+    }
+  }
+  return out;
+}
+
+function escapeSnippetRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractHighlightTerms(rawQuery) {
+  const primary = String(rawQuery || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2)
+    .slice(0, 12);
+  if (primary.length > 0) {
+    return Array.from(new Set(primary)).sort((a, b) => b.length - a.length);
+  }
+  const fallback = String(rawQuery || "")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2)
+    .slice(0, 8);
+  return Array.from(new Set(fallback)).sort((a, b) => b.length - a.length);
+}
+
+function buildSnippetSpans(rawText, rawQuery = "", maxChars = 280) {
+  const src = String(rawText ?? "");
+  if (!src.trim()) return [];
+  const limit = Math.max(16, Number(maxChars) || 280);
+
+  // Strip raw <mark>/<\/mark> delimiters into structured spans while preserving all other HTML metacharacters as pure text
+  const markTagRe = /<\/?mark\b[^>]*>/gi;
+  const baseSpans = [];
+  let depth = 0;
+  let lastIdx = 0;
+  let m;
+  while ((m = markTagRe.exec(src)) !== null) {
+    if (m.index > lastIdx) {
+      baseSpans.push({ text: src.slice(lastIdx, m.index), highlight: depth > 0 });
+    }
+    if (m[0].startsWith("</")) {
+      depth = Math.max(0, depth - 1);
+    } else {
+      depth++;
+    }
+    lastIdx = m.index + m[0].length;
+  }
+  if (lastIdx < src.length) {
+    baseSpans.push({ text: src.slice(lastIdx), highlight: depth > 0 });
+  }
+
+  const terms = extractHighlightTerms(rawQuery);
+  let spans = baseSpans;
+  if (terms.length > 0) {
+    const isAsciiWordTerms = terms.every((t) => /^[a-z0-9_]+$/i.test(t));
+    const termAlt = terms.map(escapeSnippetRegExp).join("|");
+    const matchRe = isAsciiWordTerms
+      ? new RegExp(`(?<![a-z0-9_])(?:${termAlt})[a-z0-9_]*`, "gi")
+      : new RegExp(`(?:${termAlt})`, "gi");
+    const expanded = [];
+    for (const seg of baseSpans) {
+      if (seg.highlight || !seg.text) {
+        expanded.push(seg);
+        continue;
+      }
+      matchRe.lastIndex = 0;
+      let segLast = 0;
+      let tm;
+      while ((tm = matchRe.exec(seg.text)) !== null) {
+        if (tm[0].length === 0) {
+          matchRe.lastIndex++;
+          continue;
+        }
+        if (tm.index > segLast) {
+          expanded.push({ text: seg.text.slice(segLast, tm.index), highlight: false });
+        }
+        expanded.push({ text: tm[0], highlight: true });
+        segLast = tm.index + tm[0].length;
+      }
+      if (segLast < seg.text.length) {
+        expanded.push({ text: seg.text.slice(segLast), highlight: false });
+      }
+    }
+    spans = expanded;
+  }
+
+  spans = normalizeSnippetSpans(spans);
+  if (spans.length === 0) return [];
+
+  const plainText = spans.map((s) => s.text).join("");
+  const totalLen = plainText.length;
+  if (totalLen <= limit) {
+    return spans;
+  }
+
+  let firstHitStart = -1;
+  let cursor = 0;
+  for (const seg of spans) {
+    if (seg.highlight) {
+      firstHitStart = cursor;
+      break;
+    }
+    cursor += seg.text.length;
+  }
+
+  let winStart = 0;
+  let winEnd = limit - 1;
+  if (firstHitStart >= 0 && firstHitStart >= Math.floor(limit * 0.4)) {
+    const lead = Math.floor(limit * 0.3);
+    winStart = Math.max(0, firstHitStart - lead);
+    const wsIdx = plainText.indexOf(" ", winStart);
+    if (wsIdx >= winStart && wsIdx < firstHitStart && wsIdx - winStart <= 20) {
+      winStart = wsIdx + 1;
+    }
+    const leadEllipsis = winStart > 0 ? 1 : 0;
+    if (winStart + (limit - leadEllipsis) >= totalLen) {
+      winEnd = totalLen;
+      winStart = Math.max(0, totalLen - (limit - 1));
+    } else {
+      winEnd = winStart + (limit - leadEllipsis - 1);
+    }
+  }
+
+  if (winEnd > winStart && winEnd < totalLen) {
+    const code = plainText.charCodeAt(winEnd - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) winEnd--;
+  }
+
+  const sliced = [];
+  if (winStart > 0) {
+    sliced.push({ text: "…", highlight: false });
+  }
+  let pos = 0;
+  for (const seg of spans) {
+    const segStart = pos;
+    const segEnd = pos + seg.text.length;
+    pos = segEnd;
+    if (segEnd <= winStart || segStart >= winEnd) continue;
+    const from = Math.max(0, winStart - segStart);
+    const to = Math.min(seg.text.length, winEnd - segStart);
+    if (to > from) {
+      sliced.push({ text: seg.text.slice(from, to), highlight: seg.highlight });
+    }
+  }
+  if (winEnd < totalLen) {
+    sliced.push({ text: "…", highlight: false });
+  }
+
+  return normalizeSnippetSpans(sliced);
 }
 
 function cosineSimilarityBuffer(vecFloat32, blobBuf) {
@@ -4790,6 +4961,7 @@ function searchProjectLibrary(workspacePath, { query, categoryFilter, topK = 8 }
     const absPath = path.join(pDir, row.rel_path);
     const base = path.basename(absPath);
     const citation = `[${base}](file://${absPath}#L${row.start_line || 1}-L${row.end_line || 1})`;
+    const snippetSpans = buildSnippetSpans(row.raw_text, query, 280);
     results.push({
       chunkId: row.chunk_id,
       title: row.title,
@@ -4801,6 +4973,7 @@ function searchProjectLibrary(workspacePath, { query, categoryFilter, topK = 8 }
       citation,
       contextPrefix: row.context_prefix,
       snippet: row.raw_text,
+      snippetSpans,
       rrfScore: Number(hit.rrfScore.toFixed(6)),
       bm25Rank: hit.bm25Rank,
       vectorRank: hit.vectorRank,
@@ -6539,6 +6712,7 @@ module.exports = {
   DEFAULT_MAX_MEMORY_CHARS,
   DEFAULT_PIN_TOKEN_THRESHOLD,
   MAX_UPLOAD_INPUT_BYTES,
+  MAX_LARGE_UPLOAD_BYTES,
   VALID_UI_BUCKETS,
   VALID_CONV_ID_RE,
   VALID_MODEL_ID_RE,
@@ -6626,6 +6800,7 @@ module.exports = {
   triggerPythonRagEmbed,
   rebalanceLibraryIndexing,
   ingestLibraryItem,
+  buildSnippetSpans,
   searchProjectLibrary,
   validateCronField,
   computeNextCronRun,

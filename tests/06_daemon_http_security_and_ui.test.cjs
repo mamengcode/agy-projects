@@ -3,8 +3,10 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 const vm = require("node:vm");
 const { createTestEnv } = require("./helpers.cjs");
 
@@ -21,9 +23,29 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     fs.copyFileSync(hostPreload, path.join(sdkDir, "preload.js"));
   }
 
-  const fakeAgentApi = env.createFakeAgentApi(
-    "#!/usr/bin/env node\nconsole.log(JSON.stringify({ ok: true, conversationId: 'conv-stub', cwd: process.cwd(), envPid: process.env.ANTIGRAVITY_PROJECT_ID || null }));\n"
-  );
+  const agentCounterPath = path.join(env.tmpRoot, "t06-agent-counter.txt");
+  const agentLogPath = path.join(env.tmpRoot, "t06-agent-log.jsonl");
+  const fakeAgentApi = env.createFakeAgentApi(`#!/usr/bin/env node
+const fs = require("node:fs");
+const counterPath = ${JSON.stringify(agentCounterPath)};
+const logPath = ${JSON.stringify(agentLogPath)};
+let n = 0;
+try { n = Number(fs.readFileSync(counterPath, "utf8")) || 0; } catch {}
+n += 1;
+fs.writeFileSync(counterPath, String(n), "utf8");
+const convId = "conv-stub-" + n;
+fs.appendFileSync(
+  logPath,
+  JSON.stringify({
+    args: process.argv.slice(2),
+    cwd: process.cwd(),
+    envPid: process.env.ANTIGRAVITY_PROJECT_ID || null,
+    convId
+  }) + "\\n",
+  "utf8"
+);
+console.log(JSON.stringify({ ok: true, conversationId: convId, cwd: process.cwd(), envPid: process.env.ANTIGRAVITY_PROJECT_ID || null }));
+`);
 
   const daemon = await env.startDaemon({
     ANTIGRAVITY_AGENTAPI_EXE: fakeAgentApi,
@@ -35,16 +57,44 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     await env.cleanup();
   });
 
-  await t.test("ui.html inline <script> blocks have valid JavaScript syntax", () => {
-    const uiHtml = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.html"), "utf8");
-    const blocks = [...uiHtml.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
-    assert.ok(blocks.length >= 2);
-    for (const m of blocks) {
-      if (m[1].trim()) new Function(m[1]);
+  await t.test("ui.html links external ui.css/preload.js/ui.js cleanly and ui.js is valid ES module syntax", () => {
+    const uiDir = path.join(env.REPO_ROOT, "sidecars", "project_hub");
+    const uiHtml = fs.readFileSync(path.join(uiDir, "ui.html"), "utf8");
+    const uiCss = fs.readFileSync(path.join(uiDir, "ui.css"), "utf8");
+    const uiJs = fs.readFileSync(path.join(uiDir, "ui.js"), "utf8");
+
+    assert.ok(uiCss.trim().length > 0, "ui.css must be non-empty");
+    assert.ok(uiCss.includes(":root"), "ui.css must contain root design tokens");
+    assert.ok(uiJs.trim().length > 0, "ui.js must be non-empty");
+
+    // No inline <style> or non-empty inline <script> blocks remain in ui.html
+    assert.equal(/<style\b/i.test(uiHtml), false, "ui.html must not contain inline <style> blocks");
+    const scriptBlocks = [...uiHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    assert.equal(scriptBlocks.length, 2, "ui.html should have exactly two external <script> tags");
+    for (const m of scriptBlocks) {
+      assert.ok(/\bsrc=/i.test(m[1]), `Expected external script tag, got: <script${m[1]}>`);
+      assert.equal(m[2].trim(), "", "External <script> tags must have empty inline body");
     }
+    assert.equal(/\bon[a-z]+\s*=/i.test(uiHtml), false, "ui.html must have zero inline on*= event handlers");
+
+    // Exact asset links and execution order (/preload.js before /ui.js)
+    const cssIdx = uiHtml.indexOf('<link rel="stylesheet" href="/ui.css">');
+    const preloadIdx = uiHtml.indexOf('<script defer src="/preload.js"></script>');
+    const uiJsIdx = uiHtml.indexOf('<script type="module" src="/ui.js"></script>');
+    assert.ok(cssIdx >= 0, "ui.html missing /ui.css stylesheet link");
+    assert.ok(preloadIdx >= 0, "ui.html missing deferred /preload.js script tag");
+    assert.ok(uiJsIdx >= 0, "ui.html missing module /ui.js script tag");
+    assert.ok(preloadIdx < uiJsIdx, "/preload.js must appear before /ui.js in ui.html");
+
+    // Strict ES module syntax check for ui.js
+    const check = spawnSync(process.execPath, ["--input-type=module", "--check"], {
+      input: uiJs,
+      encoding: "utf8"
+    });
+    assert.equal(check.status, 0, `ui.js failed ES module syntax check: ${check.stderr || check.stdout}`);
   });
 
-  await t.test("HTML CSP rotating nonces, security headers, no ?token= exposure, and /preload.js VM auth (GAP-09)", async () => {
+  await t.test("HTML CSP rotating nonces, security headers, no ?token= exposure, /ui.css & /ui.js ETag/304, and /preload.js VM auth (GAP-09)", async () => {
     const health = await daemon.request("GET", "/health");
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
@@ -55,21 +105,71 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     const nonceMatch = csp1.match(/script-src 'self' 'nonce-([A-Za-z0-9+/=]+)'/);
     assert.ok(nonceMatch, `Missing script-src nonce in CSP: ${csp1}`);
     const nonce1 = nonceMatch[1];
-    assert.equal(/script-src[^;]*unsafe-inline/.test(csp1), false);
-    assert.equal(/script-src[^;]*unsafe-eval/.test(csp1), false);
+    assert.equal(csp1.includes("unsafe-inline"), false, `CSP must not contain unsafe-inline: ${csp1}`);
+    assert.equal(csp1.includes("unsafe-eval"), false, `CSP must not contain unsafe-eval: ${csp1}`);
+    assert.ok(csp1.includes(`style-src 'self' 'nonce-${nonce1}'`), `Missing strict style-src nonce in CSP: ${csp1}`);
+    assert.ok(csp1.includes(`style-src-elem 'self' 'nonce-${nonce1}'`), `Missing style-src-elem nonce in CSP: ${csp1}`);
+    assert.ok(csp1.includes("style-src-attr 'none'"), `Missing style-src-attr 'none' in CSP: ${csp1}`);
+    assert.ok(csp1.includes("require-trusted-types-for 'script'"), `Missing Trusted Types in CSP: ${csp1}`);
+    assert.ok(csp1.includes("base-uri 'none'"), `Missing base-uri 'none' in CSP: ${csp1}`);
     assert.equal(h1.headers["x-content-type-options"], "nosniff");
     assert.equal(h1.headers["referrer-policy"], "no-referrer");
+    assert.equal(h1.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
     assert.equal(h1.body.includes('searchParams.set("token"'), false);
     assert.equal(h1.body.includes("/preload.js?token="), false);
     assert.equal(h1.body.includes('searchParams.delete("token")'), true);
     assert.equal(h1.body.includes("alert(1)"), false);
 
+    let inlineScripts = 0;
     for (const m of h1.body.matchAll(/<script\b([^>]*)>/gi)) {
-      if (!/\bsrc=/i.test(m[1])) assert.ok(m[1].includes(`nonce="${nonce1}"`));
+      if (!/\bsrc=/i.test(m[1])) {
+        inlineScripts++;
+        assert.ok(m[1].includes(`nonce="${nonce1}"`));
+      }
     }
+    assert.equal(inlineScripts, 1, "Served HTML should have exactly 1 nonced inline bootstrap script");
     for (const m of h1.body.matchAll(/<style\b([^>]*)>/gi)) {
       assert.ok(m[1].includes(`nonce="${nonce1}"`));
     }
+
+    // Verify bootstrap nonce script, /ui.css, /preload.js, and /ui.js appear in valid load order
+    const bootstrapIdx = h1.body.indexOf(`<script nonce="${nonce1}">`);
+    const cssLinkIdx = h1.body.indexOf('<link rel="stylesheet" href="/ui.css">');
+    const preloadTagIdx = h1.body.indexOf('<script defer src="/preload.js"></script>');
+    const uiJsTagIdx = h1.body.indexOf('<script type="module" src="/ui.js"></script>');
+    assert.ok(bootstrapIdx >= 0, "Served HTML missing nonced bootstrap script");
+    assert.ok(cssLinkIdx >= 0, "Served HTML missing /ui.css link");
+    assert.ok(preloadTagIdx > bootstrapIdx, "/preload.js must load after inline bootstrap");
+    assert.ok(uiJsTagIdx > preloadTagIdx, "/ui.js module must load after deferred /preload.js");
+
+    // Verify live /ui.css and /ui.js serving + ETag 304 caching
+    const expectedCss = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.css"), "utf8");
+    const expectedJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
+
+    const cssRes = await daemon.request("GET", "/ui.css");
+    assert.equal(cssRes.status, 200);
+    assert.match(cssRes.headers["content-type"] || "", /^text\/css\b/i);
+    assert.equal(cssRes.headers["x-content-type-options"], "nosniff");
+    assert.equal(cssRes.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
+    assert.equal(cssRes.headers["cross-origin-resource-policy"], "same-origin");
+    assert.ok(cssRes.headers["etag"], "GET /ui.css must return ETag");
+    assert.equal(cssRes.body, expectedCss);
+    const css304 = await daemon.request("GET", "/ui.css", { "If-None-Match": cssRes.headers["etag"] });
+    assert.equal(css304.status, 304);
+    assert.equal(css304.headers["etag"], cssRes.headers["etag"]);
+    assert.equal(css304.body, "");
+
+    const jsRes = await daemon.request("GET", "/ui.js");
+    assert.equal(jsRes.status, 200);
+    assert.match(jsRes.headers["content-type"] || "", /^text\/javascript\b/i);
+    assert.equal(jsRes.headers["x-content-type-options"], "nosniff");
+    assert.equal(jsRes.headers["cross-origin-resource-policy"], "same-origin");
+    assert.ok(jsRes.headers["etag"], "GET /ui.js must return ETag");
+    assert.equal(jsRes.body, expectedJs);
+    const js304 = await daemon.request("GET", "/ui.js", { "If-None-Match": jsRes.headers["etag"] });
+    assert.equal(js304.status, 304);
+    assert.equal(js304.headers["etag"], jsRes.headers["etag"]);
+    assert.equal(js304.body, "");
 
     const h2 = await daemon.request("GET", "/ui.html");
     const nonce2 = (h2.headers["content-security-policy"] || "").match(/nonce-([A-Za-z0-9+/=]+)/)[1];
@@ -154,11 +254,15 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     });
     assert.equal(okWebview.status, 200);
     assert.equal(okWebview.headers["access-control-allow-origin"], "vscode-webview://pane-1");
+    assert.equal(okWebview.headers["cross-origin-resource-policy"], "cross-origin");
 
-    // Token auth checks
+    // Token auth checks (strict X-Sidecar-Token header on ALL /api/* routes including /api/events)
     assert.equal((await daemon.request("GET", "/api/state")).status, 401);
     assert.equal((await daemon.request("GET", "/api/state", { "X-Sidecar-Token": "wrong" })).status, 401);
     assert.equal((await daemon.request("GET", `/api/state?token=${encodeURIComponent(daemon.token)}`)).status, 401);
+    assert.equal((await daemon.request("GET", "/api/events")).status, 401);
+    assert.equal((await daemon.request("GET", "/api/events", { "X-Sidecar-Token": "wrong" })).status, 401);
+    assert.equal((await daemon.request("GET", `/api/events?token=${encodeURIComponent(daemon.token)}`)).status, 401);
   });
 
   await t.test("Daemon CRUD, GAP-04 400 rejection, SSE validation, and /_sidecar/new-conversation", async () => {
@@ -169,10 +273,16 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
 
     const cA = await daemon.request("POST", "/api/projects/create", auth, { name: "HTTP A", workspacePath: wsA, goal: "gA" });
     assert.equal(cA.status, 200);
+    assert.equal(cA.json.coordinatorSpawned, true);
+    assert.ok(cA.json.config.coordinatorConversationId);
     const pidA = cA.json.config.projectId;
 
     const cB = await daemon.request("POST", "/api/projects/create", auth, { name: "HTTP B", workspacePath: wsB, goal: "gB" });
     assert.equal(cB.status, 200);
+    assert.equal(cB.json.coordinatorSpawned, true);
+    assert.ok(cB.json.config.coordinatorConversationId);
+    assert.notEqual(cB.json.config.coordinatorConversationId, cA.json.config.coordinatorConversationId);
+    assert.equal(db.loadProjectConfig(wsA).coordinatorConversationId, cA.json.config.coordinatorConversationId);
     const pidB = cB.json.config.projectId;
 
     await daemon.request("POST", "/api/projects/select", auth, { projectId: pidA });
@@ -362,8 +472,9 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     assert.equal(fs.existsSync(autoWtStart.json.thread.worktree_path), true);
     db.manageWorktree(wsWt, { action: "cleanup", threadId: wtTask.thread_id });
 
-    // 4. UI markup parity checks for GAP-14 & GAP-15
+    // 4. UI markup & script parity checks for GAP-14 & GAP-15
     const uiHtml = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.html"), "utf8");
+    const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
     for (const id of [
       'id="set-exec-engine"',
       'id="set-max-mem-chars"',
@@ -382,9 +493,9 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
       assert.ok(uiHtml.includes(id), `ui.html missing ${id}`);
     }
     assert.ok(uiHtml.includes('<option value="worktree">worktree</option>'));
-    assert.ok(uiHtml.includes("Unarchive"));
-    assert.ok(uiHtml.includes("webkitRelativePath"));
-    assert.ok(uiHtml.includes("relativePath:"));
+    assert.ok(uiJs.includes("Unarchive"));
+    assert.ok(uiJs.includes("webkitRelativePath"));
+    assert.ok(uiJs.includes("relativePath:"));
 
     // 5. GAP-16: /api/library/upload preserves relative subpaths, disambiguates collisions, and rejects traversal
     const upA = await daemon.request("POST", "/api/library/upload", auth, {
@@ -423,11 +534,18 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     assert.equal(upTrav.status, 400);
   });
 
-  await t.test("GAP-17: live SSE /api/events emits accountMemoryContent & diagnostics on init and broadcast, and ui.html wires EventSource", async () => {
+  await t.test("GAP-17 & P3 #22: live SSE /api/events enforces header auth, emits snapshots on init and broadcast, and ui.js uses fetch SSE + pagehide", async () => {
     const http = require("node:http");
     const wsSse = env.makeWorkspace("daemon-sse");
     db.createProject({ name: "SSE Proj", workspacePath: wsSse });
     const auth = { "X-Sidecar-Token": daemon.token };
+
+    // P3 #22: ?token= query authentication on /api/events MUST be rejected with HTTP 401
+    const queryAuthRejected = await daemon.request(
+      "GET",
+      `/api/events?token=${encodeURIComponent(daemon.token)}&workspacePath=${encodeURIComponent(wsSse)}`
+    );
+    assert.equal(queryAuthRejected.status, 401, "GET /api/events?token= without X-Sidecar-Token header must return 401");
 
     // Set account memory first so initial SSE frame carries it
     const acctRes = await daemon.request("POST", "/api/memory/save-account", auth, {
@@ -452,8 +570,12 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     const sseReq = http.request({
       hostname: "127.0.0.1",
       port: daemon.port,
-      path: `/api/events?token=${encodeURIComponent(daemon.token)}&workspacePath=${encodeURIComponent(wsSse)}`,
-      method: "GET"
+      path: `/api/events?workspacePath=${encodeURIComponent(wsSse)}`,
+      method: "GET",
+      headers: {
+        "X-Sidecar-Token": daemon.token,
+        Accept: "text/event-stream"
+      }
     });
 
     let sseResRef = null;
@@ -535,8 +657,12 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     const uReq = http.request({
       hostname: "127.0.0.1",
       port: daemon.port,
-      path: `/api/events?token=${encodeURIComponent(daemon.token)}`,
-      method: "GET"
+      path: "/api/events",
+      method: "GET",
+      headers: {
+        "X-Sidecar-Token": daemon.token,
+        Accept: "text/event-stream"
+      }
     });
     let uResRef = null;
     let uBuf = "";
@@ -585,17 +711,24 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
       try { uResRef?.destroy(); } catch {}
     }
 
-    // 3. ui.html EventSource wiring & cleanup assertions
-    const uiHtml = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.html"), "utf8");
-    assert.ok(uiHtml.includes("new EventSource("));
-    assert.ok(uiHtml.includes("/api/events"));
-    assert.ok(uiHtml.includes('addEventListener("snapshot"'));
-    assert.ok(uiHtml.includes("closeStateSse"));
-    assert.ok(uiHtml.includes('window.addEventListener("beforeunload", closeStateSse)'));
+    // 3. ui.js header-authenticated fetch() SSE & bfcache-safe pagehide assertions
+    const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
+    assert.equal(uiJs.includes("new EventSource("), false, "ui.js must not use EventSource");
+    assert.equal(uiJs.includes("beforeunload"), false, "ui.js must not register beforeunload (blocks bfcache)");
+    assert.equal(/[?&]token=/.test(uiJs), false, "ui.js must never construct ?token= query URLs");
+    assert.equal(/\.set\(\s*["']token["']/.test(uiJs), false, "ui.js must never set token query params");
+    assert.ok(uiJs.includes("/api/events"));
+    assert.ok(uiJs.includes('Accept: "text/event-stream"'));
+    assert.ok(uiJs.includes('"X-Sidecar-Token"'));
+    assert.ok(uiJs.includes("res.body.getReader"));
+    assert.ok(uiJs.includes("closeStateSse"));
+    assert.ok(uiJs.includes('window.addEventListener("pagehide", closeStateSse)'));
+    assert.ok(uiJs.includes('window.addEventListener("pagehide", stopWorkingTimer)'));
   });
 
   await t.test("GAP-21: static ARIA tablist/tab roles, no openUri, renderSafeSnippet XSS/mark handling, and killed-worker steer guard", () => {
     const uiHtml = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.html"), "utf8");
+    const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
 
     // 1. Static ARIA roles on tablist & all 6 tabs
     assert.ok(uiHtml.includes('id="main-tablist" role="tablist"'));
@@ -608,18 +741,19 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
 
     // 2. Non-existent window.sidecar.ui.openUri removed
     assert.equal(uiHtml.includes("openUri"), false, "ui.html must not reference non-existent sidecar.ui.openUri");
+    assert.equal(uiJs.includes("openUri"), false, "ui.js must not reference non-existent sidecar.ui.openUri");
 
     // 3. Killed-worker steer guard throws (preserving input/modal) and disables form controls
-    assert.ok(uiHtml.includes('throw new Error(`Cannot steer killed Swarm worker @${thread.swarm_member_name}.`)'));
-    assert.ok(uiHtml.includes("if (steerInput) steerInput.disabled = isKilledSwarm;"));
-    assert.ok(uiHtml.includes("if (steerBtn) steerBtn.disabled = isKilledSwarm;"));
+    assert.ok(uiJs.includes('throw new Error(`Cannot steer killed Swarm worker @${thread.swarm_member_name}.`)'));
+    assert.ok(uiJs.includes("if (steerInput) steerInput.disabled = isKilledSwarm;"));
+    assert.ok(uiJs.includes("if (steerBtn) steerBtn.disabled = isKilledSwarm;"));
     assert.ok(uiHtml.includes('id="steer-form-hint"'));
 
     // 4. Execute extracted renderSafeSnippet in VM on both setHTML and DOM fallback paths
-    const fnStart = uiHtml.indexOf("function renderSafeSnippet(");
-    const fnEnd = uiHtml.indexOf("function formatElapsedSeconds(");
+    const fnStart = uiJs.indexOf("function renderSafeSnippet(");
+    const fnEnd = uiJs.indexOf("function formatElapsedSeconds(");
     assert.ok(fnStart > 0 && fnEnd > fnStart);
-    const fnSrc = uiHtml.slice(fnStart, fnEnd);
+    const fnSrc = uiJs.slice(fnStart, fnEnd);
 
     // 4a. Native setHTML path preserves <mark> without pre-escaping
     let capturedHtml = null;
@@ -766,5 +900,846 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
 
     const ragSkillMd = fs.readFileSync(path.join(env.REPO_ROOT, "skills", "contextual-rag-curator", "SKILL.md"), "utf8");
     assert.ok(ragSkillMd.includes("45 MB") && ragSkillMd.includes("200 MB"));
+  });
+
+  await t.test("M1-M3 UI Overhaul & Security Finalization regression suite (CSP, daemon, HTML, CSS, JS)", async () => {
+    const uiDir = path.join(env.REPO_ROOT, "sidecars", "project_hub");
+    const daemonSrc = fs.readFileSync(path.join(uiDir, "daemon.cjs"), "utf8");
+    const uiHtml = fs.readFileSync(path.join(uiDir, "ui.html"), "utf8");
+    const uiCss = fs.readFileSync(path.join(uiDir, "ui.css"), "utf8");
+    const uiJs = fs.readFileSync(path.join(uiDir, "ui.js"), "utf8");
+
+    // 1. Strict CSP & daemon.cjs hardening (P3 #19, #20, #22)
+    const htmlRes = await daemon.request("GET", "/ui.html");
+    assert.equal(htmlRes.status, 200);
+    const csp = htmlRes.headers["content-security-policy"] || "";
+    const nonce = csp.match(/script-src 'self' 'nonce-([A-Za-z0-9+/=]+)'/)?.[1];
+    assert.ok(nonce, `Missing script-src nonce in CSP: ${csp}`);
+    assert.equal(csp.includes("unsafe-inline"), false, `CSP must not include unsafe-inline: ${csp}`);
+    assert.equal(csp.includes("unsafe-eval"), false, `CSP must not include unsafe-eval: ${csp}`);
+    assert.ok(csp.includes(`style-src 'self' 'nonce-${nonce}'`));
+    assert.ok(csp.includes(`style-src-elem 'self' 'nonce-${nonce}'`));
+    assert.ok(csp.includes("style-src-attr 'none'"));
+    assert.ok(csp.includes("require-trusted-types-for 'script'"));
+    assert.ok(csp.includes("base-uri 'none'"));
+    assert.equal(htmlRes.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
+
+    const assetRes = await daemon.request("GET", "/ui.css");
+    assert.equal(assetRes.headers["cross-origin-resource-policy"], "same-origin");
+    assert.equal(assetRes.headers["permissions-policy"], "camera=(), geolocation=(), microphone=()");
+
+    const injectStart = daemonSrc.indexOf("function injectSidecarBootstrap(");
+    const injectEnd = daemonSrc.indexOf("function decodeHeaderText(");
+    assert.ok(injectStart > 0 && injectEnd > injectStart);
+    const injectBody = daemonSrc.slice(injectStart, injectEnd);
+    assert.equal(injectBody.includes("/<script\\b"), false, "Legacy regex <script> nonce rewriting must be removed");
+    assert.equal(injectBody.includes("/<style\\b"), false, "Legacy regex <style> nonce rewriting must be removed");
+    assert.ok(injectBody.includes('replaceAll("__CSP_NONCE__"'), "Literal __CSP_NONCE__ placeholder replacement must remain");
+    assert.equal(daemonSrc.includes("allowQueryToken"), false, "allowQueryToken query-auth backdoor must be removed");
+    assert.equal(daemonSrc.includes("'unsafe-inline'"), false, "daemon.cjs must not emit 'unsafe-inline' in CSP");
+
+    // 2. ui.html invariants (M2-B)
+    assert.equal(/\bstyle\s*=/i.test(uiHtml), false, "ui.html must have zero inline style= attributes");
+    assert.equal(/<style\b/i.test(uiHtml), false, "ui.html must have zero <style> tags");
+    assert.equal(/\bon[a-z]+\s*=/i.test(uiHtml), false, "ui.html must have zero inline on*= event handlers");
+    const htmlScripts = [...uiHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    assert.equal(htmlScripts.length, 2, "ui.html must have zero inline <script> blocks (only /preload.js and /ui.js)");
+    for (const m of htmlScripts) {
+      assert.ok(/\bsrc=/i.test(m[1]));
+      assert.equal(m[2].trim(), "");
+    }
+    assert.ok(uiHtml.includes('<meta name="text-scale" content="scale">'), "Missing text-scale meta tag");
+    for (const requiredId of [
+      "initial-loading",
+      "dlg-confirm",
+      "toast-region",
+      "set-theme-mode",
+      "settings-sticky-bar",
+      "topbar-overflow-menu"
+    ]) {
+      assert.ok(uiHtml.includes(`id="${requiredId}"`), `ui.html missing #${requiredId}`);
+    }
+    assert.equal((uiHtml.match(/<ul\b/gi) || []).length, 14, "ui.html must have 14 semantic <ul> lists");
+    assert.equal(
+      (uiHtml.match(/<select\b[^>]*data-model-catalog\b/gi) || []).length,
+      8,
+      "ui.html must have 8 data-model-catalog <select> elements"
+    );
+
+    // 3. ui.css invariants (M2-A)
+    assert.ok(uiCss.includes("@layer"), "ui.css missing @layer cascade architecture");
+    assert.ok(uiCss.includes("@container"), "ui.css missing @container queries");
+    assert.ok(uiCss.includes("@starting-style"), "ui.css missing @starting-style");
+    assert.ok(uiCss.includes("transition-behavior: allow-discrete"), "ui.css missing transition-behavior: allow-discrete");
+    assert.match(uiCss, /@media\s*\(forced-colors:\s*active\)/, "ui.css missing forced-colors media query");
+    assert.match(uiCss, /@media\s*\(prefers-contrast:\s*more\)/, "ui.css missing prefers-contrast: more media query");
+    assert.equal(/font-size:\s*[0-9.]+px\b/i.test(uiCss), false, "ui.css must have zero px font-size declarations");
+    assert.equal(/\.stats-row\b/.test(uiCss), false, "ui.css must have zero legacy .stats-row rules");
+    assert.equal(uiCss.includes("color-mix(in srgb"), false, "ui.css must use oklch instead of color-mix(in srgb)");
+    assert.ok(uiCss.includes("--warn-light: #825600"), "ui.css missing WCAG AA #825600 light warn token");
+    assert.match(uiCss, /\.badge\.warn\s*\{[^}]*color:\s*var\(--ph-warn\)/, ".badge.warn must bind color to --ph-warn (#825600 in light mode)");
+    assert.ok(uiCss.includes(':root[data-theme-mode="light"]'), "ui.css missing explicit light theme selector");
+
+    // 4. ui.js invariants (M2-C & M3)
+    assert.equal(/\bopenThreadDetail\s*\(/.test(uiJs), false, "ui.js must have zero openThreadDetail() calls");
+    const enterHandlerStart = uiJs.indexOf('document.addEventListener("keydown"');
+    const enterHandlerEnd = uiJs.indexOf("function openNewProjectDialog(");
+    assert.ok(enterHandlerStart > 0 && enterHandlerEnd > enterHandlerStart);
+    const enterHandlerSrc = uiJs.slice(enterHandlerStart, enterHandlerEnd);
+    const composingIdx = enterHandlerSrc.indexOf("e.isComposing");
+    const preventIdx = enterHandlerSrc.indexOf("e.preventDefault()");
+    assert.ok(composingIdx > 0 && preventIdx > composingIdx, "IME isComposing guard must run before e.preventDefault()");
+
+    for (const requiredToken of [
+      "MODEL_CATALOG",
+      "withButtonBusy",
+      "validateFormControls",
+      "dataset.themeMode",
+      "formatTimestampEl",
+      "snippetSpans",
+      "application/octet-stream"
+    ]) {
+      assert.ok(uiJs.includes(requiredToken), `ui.js missing ${requiredToken}`);
+    }
+
+    const syntaxCheck = spawnSync(process.execPath, ["--input-type=module", "--check"], {
+      input: uiJs,
+      encoding: "utf8"
+    });
+    assert.equal(syntaxCheck.status, 0, `ui.js ES module check failed: ${syntaxCheck.stderr || syntaxCheck.stdout}`);
+  });
+
+  await t.test("Cross-site iframe SameSite=Lax gateway 401 asset recovery, native no-op, error UX, and safe reload", async () => {
+    const htmlRes = await daemon.request("GET", "/ui.html?token=gap09-suite-secret-token");
+    assert.equal(htmlRes.status, 200);
+    const csp = htmlRes.headers["content-security-policy"] || "";
+    const nonce = csp.match(/script-src 'self' 'nonce-([A-Za-z0-9+/=]+)'/)?.[1];
+    assert.ok(nonce, "Missing nonce in CSP");
+    const m = htmlRes.body.match(new RegExp(`<script nonce="${nonce.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}">([\\s\\S]*?)<\\/script>`));
+    assert.ok(m && m[1], "Missing nonced inline bootstrap script in /ui.html");
+    const bootstrapCode = m[1];
+
+    function makeBootstrapSandbox({ fetchImpl, readyState = "loading" }) {
+      const docListeners = new Map();
+      const winListeners = new Map();
+      const appended = [];
+      const replayedMessages = [];
+      const createdPolicies = [];
+      const loadingEl = {
+        id: "initial-loading",
+        hidden: false,
+        attrs: { "aria-busy": "true" },
+        textContent: "Loading Project Hub…",
+        removeAttribute(k) { delete this.attrs[k]; }
+      };
+      let replacedUrl = null;
+
+      function addL(map, type, fn) {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type).add(fn);
+      }
+      function rmL(map, type, fn) {
+        map.get(type)?.delete(fn);
+      }
+      function emit(map, type, ev) {
+        for (const fn of [...(map.get(type) || [])]) fn(ev);
+      }
+
+      const sandbox = {
+        URL,
+        Promise,
+        Error,
+        MessageEvent: class MessageEvent {
+          constructor(type, init = {}) {
+            this.type = type;
+            this.data = init.data;
+          }
+        },
+        fetch: fetchImpl,
+        location: { href: `http://127.0.0.1:${daemon.port}/ui.html?token=${daemon.token}` },
+        history: { replaceState: (_s, _t, u) => { replacedUrl = u; } },
+        trustedTypes: {
+          createPolicy(name, rules) {
+            createdPolicies.push(name);
+            return {
+              createScript(s) {
+                return { __trustedScript: true, value: rules.createScript(s) };
+              }
+            };
+          }
+        },
+        addEventListener: (t, fn) => addL(winListeners, t, fn),
+        removeEventListener: (t, fn) => rmL(winListeners, t, fn),
+        dispatchEvent: (ev) => {
+          replayedMessages.push(ev.data);
+          emit(winListeners, ev.type, ev);
+          return true;
+        },
+        document: {
+          readyState,
+          head: {
+            appendChild(el) {
+              appended.push(el);
+              if (el.tagName === "SCRIPT" && el.attrs["data-agy-fallback"] === "/preload.js") {
+                sandbox.sidecar = { ready: true };
+              }
+              if (el.tagName === "SCRIPT" && el.attrs["data-agy-fallback"] === "/ui.js") {
+                sandbox.__AGY_PROJECT_HUB_BOOTED__ = true;
+              }
+              return el;
+            }
+          },
+          documentElement: null,
+          createElement(tag) {
+            return {
+              tagName: tag.toUpperCase(),
+              nonce: "",
+              type: "",
+              attrs: {},
+              textContent: "",
+              setAttribute(k, v) { this.attrs[k] = String(v); },
+              getAttribute(k) { return this.attrs[k] ?? null; }
+            };
+          },
+          getElementById(id) {
+            return id === "initial-loading" ? loadingEl : null;
+          },
+          querySelector() {
+            return null;
+          },
+          addEventListener: (t, fn) => addL(docListeners, t, fn)
+        }
+      };
+      sandbox.document.documentElement = sandbox.document.head;
+      sandbox.window = sandbox;
+
+      return {
+        sandbox,
+        appended,
+        replayedMessages,
+        createdPolicies,
+        loadingEl,
+        getReplacedUrl: () => replacedUrl,
+        emitDoc: (type, ev) => emit(docListeners, type, ev),
+        emitWin: (type, ev) => emit(winListeners, type, ev)
+      };
+    }
+
+    // 1. Cross-site iframe 401 failure -> authenticated X-Sidecar-Token recovery + Trusted Types + message replay
+    const fetchedPaths = [];
+    const expectedCss = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.css"), "utf8");
+    const sb1 = makeBootstrapSandbox({
+      fetchImpl: async (reqPath, opts = {}) => {
+        const hdrTok = opts.headers && (opts.headers["X-Sidecar-Token"] || opts.headers["x-sidecar-token"]);
+        if (hdrTok !== daemon.token) {
+          return { ok: false, status: 401, text: async () => "unauthorized" };
+        }
+        fetchedPaths.push(reqPath);
+        const r = await daemon.request("GET", reqPath);
+        return { ok: r.status === 200, status: r.status, text: async () => r.body };
+      }
+    });
+    vm.runInNewContext(bootstrapCode, sb1.sandbox);
+    assert.equal(sb1.getReplacedUrl(), `http://127.0.0.1:${daemon.port}/ui.html`, "Bootstrap must strip ?token= from URL");
+
+    // Simulate gateway 401 errors on static tags + early host postMessages
+    sb1.emitDoc("error", { target: { tagName: "LINK", getAttribute: (k) => (k === "href" ? "/ui.css" : null) } });
+    sb1.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/preload.js" : null) } });
+    sb1.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/ui.js" : null) } });
+    sb1.emitWin("message", { data: { type: "theme-change", payload: { cssVariables: { "--background": "#0d1117" } } } });
+    sb1.emitWin("message", { data: { type: "workspace-change", payload: { workspaceUris: ["file:///tmp/ws"] } } });
+
+    sb1.sandbox.document.readyState = "interactive";
+    sb1.emitDoc("DOMContentLoaded", {});
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.deepEqual(new Set(fetchedPaths), new Set(["/ui.css", "/preload.js", "/ui.js"]));
+    assert.deepEqual(sb1.createdPolicies, ["agy-sidecar-bootstrap"]);
+
+    const styleEl = sb1.appended.find((el) => el.tagName === "STYLE");
+    const scriptEls = sb1.appended.filter((el) => el.tagName === "SCRIPT");
+    assert.ok(styleEl, "Fallback <style> must be appended for /ui.css");
+    assert.equal(styleEl.nonce, nonce);
+    assert.equal(styleEl.attrs.nonce, nonce);
+    assert.equal(styleEl.textContent, expectedCss);
+
+    assert.equal(scriptEls.length, 2, "Must inject both /preload.js and /ui.js");
+    assert.equal(scriptEls[0].attrs["data-agy-fallback"], "/preload.js");
+    assert.equal(scriptEls[0].type, "");
+    assert.equal(scriptEls[0].nonce, nonce);
+    assert.equal(scriptEls[0].textContent.__trustedScript, true);
+    assert.equal(scriptEls[1].attrs["data-agy-fallback"], "/ui.js");
+    assert.equal(scriptEls[1].type, "module");
+    assert.equal(scriptEls[1].nonce, nonce);
+    assert.equal(scriptEls[1].textContent.__trustedScript, true);
+    assert.equal(sb1.replayedMessages.length, 2, "Early theme-change and workspace-change messages must be replayed");
+
+    // 2. Native load (top-level / cookie-enabled) -> zero fallback fetches or injected elements
+    const nativeFetches = [];
+    const sb2 = makeBootstrapSandbox({
+      fetchImpl: async (reqPath) => {
+        nativeFetches.push(reqPath);
+        return { ok: true, status: 200, text: async () => "" };
+      }
+    });
+    vm.runInNewContext(bootstrapCode, sb2.sandbox);
+    sb2.sandbox.sidecar = { ready: true };
+    sb2.sandbox.__AGY_PROJECT_HUB_BOOTED__ = true;
+    sb2.emitDoc("load", { target: { tagName: "LINK", getAttribute: (k) => (k === "href" ? "/ui.css" : null) } });
+    sb2.emitDoc("load", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/preload.js" : null) } });
+    sb2.emitDoc("load", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/ui.js" : null) } });
+    sb2.sandbox.document.readyState = "interactive";
+    sb2.emitDoc("DOMContentLoaded", {});
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(nativeFetches.length, 0, "Native cookie-enabled load must not trigger duplicate fallback fetches");
+    assert.equal(sb2.appended.length, 0, "Native load must not inject fallback elements");
+
+    // 3. Authenticated fallback failure surfaces error in #initial-loading instead of spinning forever (zero unhandled rejections)
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const sb3 = makeBootstrapSandbox({
+        fetchImpl: async () => ({ ok: false, status: 500, text: async () => "server error" })
+      });
+      vm.runInNewContext(bootstrapCode, sb3.sandbox);
+      sb3.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/preload.js" : null) } });
+      sb3.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/ui.js" : null) } });
+      sb3.sandbox.document.readyState = "interactive";
+      sb3.emitDoc("DOMContentLoaded", {});
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(sb3.loadingEl.attrs["aria-busy"], undefined);
+      assert.match(sb3.loadingEl.textContent, /Failed to load Project Hub UI/i);
+
+      // 4. /preload.js 500 failure must NOT block /ui.js from booting, and early theme vars must still be preserved
+      const sb4 = makeBootstrapSandbox({
+        fetchImpl: async (reqPath, opts = {}) => {
+          const hdrTok = opts.headers && (opts.headers["X-Sidecar-Token"] || opts.headers["x-sidecar-token"]);
+          if (hdrTok !== daemon.token) return { ok: false, status: 401, text: async () => "unauthorized" };
+          if (reqPath === "/preload.js") return { ok: false, status: 500, text: async () => "preload down" };
+          const r = await daemon.request("GET", reqPath);
+          return { ok: r.status === 200, status: r.status, text: async () => r.body };
+        }
+      });
+      vm.runInNewContext(bootstrapCode, sb4.sandbox);
+      sb4.emitWin("message", { data: { type: "theme-change", payload: { cssVariables: { "--background": "#11161c" } } } });
+      sb4.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/preload.js" : null) } });
+      sb4.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/ui.js" : null) } });
+      sb4.sandbox.document.readyState = "interactive";
+      sb4.emitDoc("DOMContentLoaded", {});
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(sb4.sandbox.__AGY_PROJECT_HUB_BOOTED__, true, "/ui.js must still boot even if /preload.js returns 500");
+      assert.equal(sb4.sandbox.__AGY_EARLY_THEME_VARS__?.["--background"], "#11161c");
+
+      // 5. Boot watchdog surfaces error in #initial-loading when async /ui.js module throws before setting __AGY_PROJECT_HUB_BOOTED__
+      const watchdogTimers = [];
+      const sb5 = makeBootstrapSandbox({
+        fetchImpl: async (reqPath) => ({ ok: true, status: 200, text: async () => (reqPath === "/ui.js" ? "throw new Error('boom')" : "") })
+      });
+      sb5.sandbox.setTimeout = (fn) => { watchdogTimers.push(fn); return watchdogTimers.length; };
+      sb5.sandbox.document.head.appendChild = (el) => {
+        sb5.appended.push(el);
+        // Simulate async module crash: do NOT set __AGY_PROJECT_HUB_BOOTED__, emit window error instead
+        if (el.tagName === "SCRIPT" && el.attrs["data-agy-fallback"] === "/ui.js") {
+          sb5.emitWin("error", { error: new Error("UI_CRASH_BEFORE_BOOT"), message: "UI_CRASH_BEFORE_BOOT" });
+        }
+        return el;
+      };
+      vm.runInNewContext(bootstrapCode, sb5.sandbox);
+      sb5.sandbox.sidecar = { ready: true };
+      sb5.emitDoc("load", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/preload.js" : null) } });
+      sb5.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/ui.js" : null) } });
+      sb5.sandbox.document.readyState = "interactive";
+      sb5.emitDoc("DOMContentLoaded", {});
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(watchdogTimers.length >= 1, "Boot watchdog timer must be armed after /ui.js fallback injection");
+      for (const fn of watchdogTimers) fn();
+      assert.equal(sb5.loadingEl.attrs["aria-busy"], undefined);
+      assert.match(sb5.loadingEl.textContent, /UI_CRASH_BEFORE_BOOT/);
+
+      assert.equal(unhandled.length, 0, `Bootstrap must never emit unhandled promise rejections, got: ${unhandled.join("; ")}`);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    // 6. ui.js boot marker & cross-site/cookie-safe reload invariants
+    const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
+    const bootMarkerIdx = uiJs.indexOf("window.__AGY_PROJECT_HUB_BOOTED__ = true;");
+    const initialRefreshIdx = uiJs.lastIndexOf("refreshState(false)");
+    assert.ok(bootMarkerIdx > 0 && initialRefreshIdx > bootMarkerIdx, "Boot marker must be set after synchronous setup right before top-level refreshState(false)");
+    assert.ok(bootMarkerIdx > 1000, "Boot marker must not be set on line 1 before synchronous top-level initialization completes");
+    assert.ok(uiJs.includes('function reloadPageSafely(reason = "hot-reload")'));
+    assert.ok(uiJs.includes('reloadPageSafely("auth")'));
+    assert.ok(uiJs.includes('reloadPageSafely("hot-reload")'));
+    assert.ok(uiJs.includes('fetchWithTimeout("/ui.html", { headers: buildAuthHeaders(false), cache: "no-store" }'));
+  });
+
+  await t.test("Coordinator Auto-Spawn: POST /api/projects/create (--title, --model, host ANTIGRAVITY_PROJECT_ID, 400 invalid ID, concurrency, GAP-18, Refinement #2)", async () => {
+    const auth = { "X-Sidecar-Token": daemon.token };
+    const readLogs = () =>
+      fs.existsSync(agentLogPath)
+        ? fs
+            .readFileSync(agentLogPath, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l))
+        : [];
+
+    // 1. Invalid coordinatorConversationId on uninitialized workspace -> 400 without creating coordinator_spawn.lock
+    const wsInvalid = env.makeWorkspace("http-invalid-coord");
+    const badCreate = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Invalid Coord",
+      workspacePath: wsInvalid,
+      coordinatorConversationId: "bad id with spaces!"
+    });
+    assert.equal(badCreate.status, 400);
+    assert.equal(fs.existsSync(path.join(wsInvalid, ".agy-project", "state", "coordinator_spawn.lock")), false);
+    assert.equal(fs.existsSync(path.join(wsInvalid, ".agy-project", "config.json")), false);
+
+    // 2. --title, omitted --model when inherit, hostProjectId forwarding (not cfg.projectId), and Turn-1 self-bootstrap prompt
+    const beforeCount1 = readLogs().length;
+    const wsSpawn1 = env.makeWorkspace("http-auto-spawn-1");
+    const res1 = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Spawn Alpha",
+      workspacePath: wsSpawn1,
+      goal: "Ship feature",
+      hostProjectId: "host-ls-proj-123"
+    });
+    assert.equal(res1.status, 200);
+    assert.equal(res1.json.coordinatorSpawned, true);
+    assert.equal(res1.json.coordinatorStatus, "spawned");
+    assert.ok(res1.json.coordinatorConversationId);
+    const logsAfter1 = readLogs();
+    assert.equal(logsAfter1.length, beforeCount1 + 1);
+    const last1 = logsAfter1[logsAfter1.length - 1];
+    assert.equal(last1.envPid, "host-ls-proj-123");
+    assert.notEqual(last1.envPid, res1.json.config.projectId);
+    assert.ok(last1.args.includes("--title"));
+    assert.equal(last1.args[last1.args.indexOf("--title") + 1], "Spawn Alpha Coordinator");
+    assert.equal(last1.args.some((a) => a.startsWith("--model=")), false, "inherit coordinatorModel must omit --model");
+    const prompt1 = last1.args[last1.args.length - 1];
+    assert.ok(prompt1.includes("get_project_overview"));
+
+    // 3. Re-creating on already-bound workspace returns already_bound with 0 new spawns
+    const resRe = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Spawn Alpha",
+      workspacePath: wsSpawn1
+    });
+    assert.equal(resRe.status, 200);
+    assert.equal(resRe.json.coordinatorAlreadyBound, true);
+    assert.equal(resRe.json.coordinatorSpawned, false);
+    assert.equal(resRe.json.coordinatorStatus, "already_bound");
+    assert.equal(resRe.json.coordinatorConversationId, res1.json.coordinatorConversationId);
+    assert.equal(readLogs().length, logsAfter1.length);
+
+    // 4. --model=<coordinatorModel> forwarded when configured
+    const wsModel = env.makeWorkspace("http-auto-model");
+    const createdModel = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Model Proj",
+      workspacePath: wsModel,
+      autoStartCoordinator: false
+    });
+    assert.equal(createdModel.status, 200);
+    assert.equal(createdModel.json.coordinatorStatus, "skipped");
+    assert.equal(createdModel.json.coordinatorConversationId, null);
+    db.updateProjectSettings(wsModel, { models: { coordinatorModel: "pro" } });
+
+    const beforeModelLogs = readLogs().length;
+    const ensuredModel = await daemon.request("POST", "/api/coordinator/ensure", auth, {
+      workspacePath: wsModel,
+      hostProjectId: "host-ls-proj-model"
+    });
+    assert.equal(ensuredModel.status, 200);
+    assert.equal(ensuredModel.json.spawned, true);
+    const logsModel = readLogs();
+    assert.equal(logsModel.length, beforeModelLogs + 1);
+    assert.ok(logsModel[logsModel.length - 1].args.includes("--model=pro"));
+    assert.equal(logsModel[logsModel.length - 1].envPid, "host-ls-proj-model");
+
+    // 5. Lock idempotency & concurrency (two concurrent ensure + autoSpawn:false -> callCount === 1)
+    const wsConc = env.makeWorkspace("http-conc-lock");
+    await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Conc Lock",
+      workspacePath: wsConc,
+      autoStartCoordinator: false
+    });
+    const beforeConc = readLogs().length;
+    const [e1, e2, eFalse] = await Promise.all([
+      daemon.request("POST", "/api/coordinator/ensure", auth, { workspacePath: wsConc }),
+      daemon.request("POST", "/api/coordinator/ensure", auth, { workspacePath: wsConc }),
+      daemon.request("POST", "/api/coordinator/ensure", auth, { workspacePath: wsConc, autoSpawn: false })
+    ]);
+    assert.equal(e1.status, 200);
+    assert.equal(e2.status, 200);
+    assert.equal(e1.json.coordinatorConversationId, e2.json.coordinatorConversationId);
+    if (eFalse.status === 200) {
+      assert.equal(eFalse.json.coordinatorConversationId, e1.json.coordinatorConversationId);
+    }
+    assert.equal(readLogs().length - beforeConc, 1, "Concurrent /api/coordinator/ensure calls must invoke agentapi exactly once");
+
+    // 6. GAP-18 non-stealing when hostConversationId is supplied without bindCurrentAsCoordinator
+    const wsExisting = env.makeWorkspace("http-gap18-existing");
+    await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Existing Owner",
+      workspacePath: wsExisting,
+      coordinatorConversationId: "chat-existing-host"
+    });
+    const wsNewA = env.makeWorkspace("http-gap18-a");
+    const wsNewB = env.makeWorkspace("http-gap18-b");
+    const gA = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "GAP18 A",
+      workspacePath: wsNewA,
+      hostConversationId: "chat-existing-host"
+    });
+    const gB = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "GAP18 B",
+      workspacePath: wsNewB,
+      hostConversationId: "chat-existing-host"
+    });
+    assert.equal(gA.json.coordinatorSpawned, true);
+    assert.equal(gB.json.coordinatorSpawned, true);
+    assert.notEqual(gA.json.coordinatorConversationId, "chat-existing-host");
+    assert.notEqual(gB.json.coordinatorConversationId, "chat-existing-host");
+    assert.notEqual(gA.json.coordinatorConversationId, gB.json.coordinatorConversationId);
+    assert.equal(db.loadProjectConfig(wsExisting).coordinatorConversationId, "chat-existing-host");
+
+    // 7. Refinement #2: partial-init config.json-only reports already_bound, and explicit override reports bound_explicit
+    const wsPartial = env.makeWorkspace("http-partial-init");
+    fs.mkdirSync(path.join(wsPartial, ".agy-project"), { recursive: true });
+    fs.writeFileSync(
+      path.join(wsPartial, ".agy-project", "config.json"),
+      JSON.stringify({ projectId: "p-partial-http", name: "Partial HTTP", coordinatorConversationId: "conv-partial-http", status: "active" }),
+      "utf8"
+    );
+    const pRes1 = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Partial HTTP",
+      workspacePath: wsPartial
+    });
+    assert.equal(pRes1.status, 200);
+    assert.equal(pRes1.json.coordinatorAlreadyBound, true);
+    assert.equal(pRes1.json.coordinatorStatus, "already_bound");
+    assert.equal(pRes1.json.coordinatorConversationId, "conv-partial-http");
+
+    const pRes2 = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Partial HTTP",
+      workspacePath: wsPartial,
+      coordinatorConversationId: "conv-override-http"
+    });
+    assert.equal(pRes2.status, 200);
+    assert.equal(pRes2.json.coordinatorStatus, "bound_explicit");
+    assert.equal(pRes2.json.coordinatorConversationId, "conv-override-http");
+  });
+
+  await t.test("Coordinator Auto-Spawn: non-fatal HTTP 200 degradation on ENOENT & ETIMEDOUT + /api/coordinator/ensure retry", async () => {
+    // 1. ENOENT degradation
+    const envEnoent = createTestEnv("agy-t06-enoent-");
+    const dEnoent = await envEnoent.startDaemon({
+      ANTIGRAVITY_AGENTAPI_EXE: "/nonexistent/agentapi-missing-bin",
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-enoent"
+    });
+    try {
+      const ws = envEnoent.makeWorkspace("ws-enoent");
+      const r = await dEnoent.request("POST", "/api/projects/create", { "X-Sidecar-Token": dEnoent.token }, {
+        name: "ENOENT Proj",
+        workspacePath: ws
+      });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.coordinatorSpawned, false);
+      assert.equal(r.json.spawnFailed, true);
+      assert.equal(r.json.coordinatorStatus, "spawn_failed");
+      assert.equal(r.json.config.coordinatorConversationId, null);
+    } finally {
+      await dEnoent.stop();
+      await envEnoent.cleanup();
+    }
+
+    // 2. ETIMEDOUT degradation + retry with working agentapi
+    const envTout = createTestEnv("agy-t06-tout-");
+    const modePath = path.join(envTout.tmpRoot, "mode.txt");
+    fs.writeFileSync(modePath, "sleep", "utf8");
+    const toggleFake = envTout.createFakeAgentApi(`#!/usr/bin/env node
+const fs = require("node:fs");
+const mode = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();
+if (mode === "sleep") {
+  setTimeout(() => console.log(JSON.stringify({ ok: true, conversationId: "conv-too-late" })), 1500);
+} else {
+  console.log(JSON.stringify({ ok: true, conversationId: "conv-retry-ok" }));
+}
+`);
+    const dTout = await envTout.startDaemon({
+      ANTIGRAVITY_AGENTAPI_EXE: toggleFake,
+      AGY_AGENTAPI_TIMEOUT_MS: "200",
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-tout"
+    });
+    try {
+      const ws = envTout.makeWorkspace("ws-tout");
+      const auth = { "X-Sidecar-Token": dTout.token };
+      const r = await dTout.request("POST", "/api/projects/create", auth, {
+        name: "Timeout Proj",
+        workspacePath: ws
+      });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.coordinatorSpawned, false);
+      assert.equal(r.json.timedOut, true);
+      assert.equal(r.json.coordinatorStatus, "timed_out");
+      assert.equal(r.json.config.coordinatorConversationId, null);
+
+      // Switch stub to healthy mode and retry via POST /api/coordinator/ensure
+      fs.writeFileSync(modePath, "ok", "utf8");
+      const retry = await dTout.request("POST", "/api/coordinator/ensure", auth, {
+        workspacePath: ws,
+        autoSpawn: true
+      });
+      assert.equal(retry.status, 200);
+      assert.equal(retry.json.ok, true);
+      assert.equal(retry.json.spawned, true);
+      assert.equal(retry.json.coordinatorConversationId, "conv-retry-ok");
+    } finally {
+      await dTout.stop();
+      await envTout.cleanup();
+    }
+  });
+
+  await t.test("Coordinator Auto-Spawn: Static UI/CSP, timeout budget, opt-in checkboxes, and retry UX checks", () => {
+    const uiDir = path.join(env.REPO_ROOT, "sidecars", "project_hub");
+    const uiHtml = fs.readFileSync(path.join(uiDir, "ui.html"), "utf8");
+    const uiJs = fs.readFileSync(path.join(uiDir, "ui.js"), "utf8");
+
+    // 1. ui.html opt-in checkbox & CSP invariants
+    assert.ok(uiHtml.includes('id="np-bind-current-wrap" class="checkbox-row" hidden'));
+    assert.ok(uiHtml.includes('id="np-bind-current" name="bindCurrentAsCoordinator"'));
+    assert.equal(/\bstyle\s*=/i.test(uiHtml), false);
+    assert.equal(/<style\b/i.test(uiHtml), false);
+    assert.equal(/\bon[a-z]+\s*=/i.test(uiHtml), false);
+
+    // 2. ui.js no unconditional HOST_CONVERSATION_ID binding
+    assert.equal(
+      uiJs.includes("coordinatorConversationId: HOST_CONVERSATION_ID || null"),
+      false,
+      "ui.js must not unconditionally send coordinatorConversationId: HOST_CONVERSATION_ID || null"
+    );
+
+    // 3. Required UI auto-spawn tokens & Refinement #3 meta.project_id fallback
+    for (const token of [
+      "autoStartCoordinator",
+      "bindCurrentAsCoordinator",
+      "lastCoordinatorAttempt",
+      "btn-banner-start-coordinator",
+      "inline-np-bind-current",
+      "meta?.project_id"
+    ]) {
+      assert.ok(uiJs.includes(token), `ui.js missing ${token}`);
+    }
+
+    // 4. defaultApiTimeoutMs >= 35000 for both /api/projects/create and /api/coordinator/ensure (Refinement #1)
+    const fnStart = uiJs.indexOf("function defaultApiTimeoutMs(");
+    const fnEnd = uiJs.indexOf("let refreshTokenPromise");
+    assert.ok(fnStart > 0 && fnEnd > fnStart);
+    const timeoutSandbox = {};
+    vm.runInNewContext(`${uiJs.slice(fnStart, fnEnd)}\nthis.defaultApiTimeoutMs = defaultApiTimeoutMs;`, timeoutSandbox);
+    assert.ok(timeoutSandbox.defaultApiTimeoutMs("/api/projects/create") >= 35000);
+    assert.ok(timeoutSandbox.defaultApiTimeoutMs("/api/coordinator/ensure") >= 35000);
+
+    // 5. Ordering & syntax invariants preserved
+    const enterIdx = uiJs.indexOf('document.addEventListener("keydown"');
+    const openNewIdx = uiJs.indexOf("function openNewProjectDialog(");
+    assert.ok(enterIdx > 0 && openNewIdx > enterIdx);
+    const snipIdx = uiJs.indexOf("function renderSafeSnippet(");
+    const elapsedIdx = uiJs.indexOf("function formatElapsedSeconds(");
+    assert.ok(snipIdx > 0 && elapsedIdx > snipIdx);
+
+    const syntaxCheck = spawnSync(process.execPath, ["--input-type=module", "--check"], {
+      input: uiJs,
+      encoding: "utf8"
+    });
+    assert.equal(syntaxCheck.status, 0, `ui.js ES module check failed: ${syntaxCheck.stderr || syntaxCheck.stdout}`);
+
+    // 6. Coordinator rules & skill docs instruct native ask_question usage
+    const agentsRules = fs.readFileSync(path.join(env.REPO_ROOT, "rules", "AGENTS.md"), "utf8");
+    const coordSkill = fs.readFileSync(path.join(env.REPO_ROOT, "skills", "project-coordinator", "SKILL.md"), "utf8");
+    assert.ok(agentsRules.includes("ask_question"), "rules/AGENTS.md must instruct native ask_question usage");
+    assert.ok(coordSkill.includes("ask_question"), "skills/project-coordinator/SKILL.md must instruct native ask_question usage");
+  });
+
+  await t.test("ConversationService/CreateConversation preferred path, fallback to agentapi, timeout guard, and /_sidecar delete", async () => {
+    const envSvc = createTestEnv("agy-t06-convsvc-");
+    const agentLogFile = path.join(envSvc.tmpRoot, "svc-fallback-agentapi.jsonl");
+    const agentFallbackBin = envSvc.createFakeAgentApi(`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(agentLogFile)}, JSON.stringify({ args: process.argv.slice(2), envPid: process.env.ANTIGRAVITY_PROJECT_ID || null }) + "\\n", "utf8");
+console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1" }));
+`);
+    const readAgentFallbackLogs = () =>
+      fs.existsSync(agentLogFile)
+        ? fs.readFileSync(agentLogFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+        : [];
+
+    let svcMode = "ok";
+    let svcCounter = 0;
+    const svcRequests = [];
+    const mockLsServer = http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => {
+        raw += chunk;
+      });
+      req.on("end", () => {
+        let body = null;
+        try { body = raw ? JSON.parse(raw) : null; } catch {}
+        svcRequests.push({
+          method: req.method,
+          url: req.url,
+          headers: req.headers,
+          body
+        });
+        if (req.url === "/product.v1.ConversationService/CreateConversation") {
+          if (svcMode === "error") {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ code: "internal", message: "mock LS failure" }));
+            return;
+          }
+          if (svcMode === "timeout") {
+            const tmr = setTimeout(() => {
+              if (!res.writableEnded) {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ conversation: { id: "conv-svc-late" } }));
+              }
+            }, 600);
+            tmr.unref?.();
+            return;
+          }
+          svcCounter += 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ conversation: { id: `conv-ls-svc-${svcCounter}` } }));
+          return;
+        }
+        if (req.url === "/product.v1.ConversationService/DeleteConversation") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({}));
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not found" }));
+      });
+    });
+
+    await new Promise((resolve) => mockLsServer.listen(0, "127.0.0.1", resolve));
+    const lsPort = mockLsServer.address().port;
+    const dSvc = await envSvc.startDaemon({
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsPort}`,
+      ANTIGRAVITY_CSRF_TOKEN: "csrf-secret-test-tok",
+      ANTIGRAVITY_AGENTAPI_EXE: agentFallbackBin,
+      AGY_AGENTAPI_TIMEOUT_MS: "250",
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-convsvc"
+    });
+
+    try {
+      const auth = { "X-Sidecar-Token": dSvc.token };
+
+      // 1. Diagnostics reports ConversationService available without leaking CSRF token
+      const diag = await dSvc.request("GET", "/api/diagnostics", auth);
+      assert.equal(diag.status, 200);
+      assert.equal(diag.json.connectors.conversationService.available, true);
+      assert.equal(diag.json.connectors.conversationService.preferredMethod, "ConversationService/CreateConversation");
+      assert.equal(diag.body.includes("csrf-secret-test-tok"), false, "Diagnostics must never leak CSRF token");
+
+      // 2. Primary CreateConversation path binds conversation.id, sets required Connect headers, skips agentapi
+      const wsSvc1 = envSvc.makeWorkspace("ws-convsvc-1");
+      const r1 = await dSvc.request("POST", "/api/projects/create", auth, {
+        name: "LS Service Proj",
+        workspacePath: wsSvc1,
+        goal: "Interactive ask_question cards",
+        hostProjectId: "host-ls-project-abc"
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(r1.json.coordinatorSpawned, true);
+      assert.equal(r1.json.coordinatorStatus, "spawned");
+      assert.equal(r1.json.coordinatorConversationId, "conv-ls-svc-1");
+      assert.equal(readAgentFallbackLogs().length, 0, "Primary CreateConversation must not invoke agentapi");
+      assert.equal(svcRequests.length, 1);
+      assert.equal(svcRequests[0].url, "/product.v1.ConversationService/CreateConversation");
+      assert.equal(svcRequests[0].headers["connect-protocol-version"], "1");
+      assert.equal(svcRequests[0].headers["x-antigravity-csrf-token"], "csrf-secret-test-tok");
+      assert.equal(svcRequests[0].body.title, "LS Service Proj Coordinator");
+      assert.equal(svcRequests[0].body.projectId, "host-ls-project-abc");
+      assert.equal(svcRequests[0].body.model, undefined, "inherit coordinatorModel must omit model");
+      assert.ok(Array.isArray(svcRequests[0].body.prompt) && svcRequests[0].body.prompt.length === 1);
+      assert.ok(svcRequests[0].body.prompt[0].text.includes("ask_question"));
+
+      // 3. Configured non-inherit coordinatorModel is passed to CreateConversation
+      const wsSvcModel = envSvc.makeWorkspace("ws-convsvc-model");
+      await dSvc.request("POST", "/api/projects/create", auth, {
+        name: "LS Model Proj",
+        workspacePath: wsSvcModel,
+        autoStartCoordinator: false
+      });
+      await dSvc.request("POST", "/api/settings/update", auth, {
+        workspacePath: wsSvcModel,
+        models: { coordinatorModel: "pro" }
+      });
+      const rModel = await dSvc.request("POST", "/api/coordinator/ensure", auth, {
+        workspacePath: wsSvcModel,
+        hostProjectId: "host-ls-project-model"
+      });
+      assert.equal(rModel.status, 200);
+      assert.equal(rModel.json.spawned, true);
+      assert.equal(rModel.json.coordinatorConversationId, "conv-ls-svc-2");
+      assert.equal(rModel.json.spawnMethod, "ConversationService/CreateConversation");
+      assert.equal(svcRequests[svcRequests.length - 1].body.model, "pro");
+      assert.equal(svcRequests[svcRequests.length - 1].body.projectId, "host-ls-project-model");
+
+      // 4. /_sidecar/new-conversation (allowEmptyPrompt + internal projectId filtering) & /_sidecar/delete-conversation
+      const rEmpty = await dSvc.request("POST", "/_sidecar/new-conversation", auth, {
+        title: "Smoke Check Empty",
+        projectId: r1.json.config.projectId,
+        allowEmptyPrompt: true
+      });
+      assert.equal(rEmpty.status, 200);
+      assert.equal(rEmpty.json.conversationId, "conv-ls-svc-3");
+      const emptyReq = svcRequests[svcRequests.length - 1];
+      assert.equal(emptyReq.body.prompt, undefined, "allowEmptyPrompt with no message must omit prompt");
+      assert.equal(emptyReq.body.projectId, undefined, "Internal agy-projects projectId must not leak to LS CreateConversation");
+
+      const rDel = await dSvc.request("POST", "/_sidecar/delete-conversation", auth, {
+        conversationId: "conv-ls-svc-3"
+      });
+      assert.equal(rDel.status, 200);
+      assert.equal(rDel.json.ok, true);
+      assert.equal(svcRequests[svcRequests.length - 1].url, "/product.v1.ConversationService/DeleteConversation");
+      assert.deepEqual(svcRequests[svcRequests.length - 1].body, { conversationId: "conv-ls-svc-3" });
+
+      // 5. HTTP 500 from ConversationService falls back cleanly to agentapi new-conversation
+      svcMode = "error";
+      const wsFallback = envSvc.makeWorkspace("ws-convsvc-fallback");
+      const rFb = await dSvc.request("POST", "/api/projects/create", auth, {
+        name: "Fallback Proj",
+        workspacePath: wsFallback,
+        hostProjectId: "host-ls-fallback"
+      });
+      assert.equal(rFb.status, 200);
+      assert.equal(rFb.json.coordinatorSpawned, true);
+      assert.equal(rFb.json.coordinatorConversationId, "conv-agentapi-fallback-1");
+      const fbLogs = readAgentFallbackLogs();
+      assert.equal(fbLogs.length, 1);
+      assert.equal(fbLogs[0].envPid, "host-ls-fallback");
+
+      // 6. Timeout from ConversationService does NOT spawn a duplicate via agentapi
+      svcMode = "timeout";
+      const wsSvcTout = envSvc.makeWorkspace("ws-convsvc-timeout");
+      const rTout = await dSvc.request("POST", "/api/projects/create", auth, {
+        name: "Timeout Svc Proj",
+        workspacePath: wsSvcTout
+      });
+      assert.equal(rTout.status, 200);
+      assert.equal(rTout.json.coordinatorSpawned, false);
+      assert.equal(rTout.json.timedOut, true);
+      assert.equal(rTout.json.coordinatorStatus, "timed_out");
+      assert.equal(readAgentFallbackLogs().length, 1, "Timeout on CreateConversation must not spawn duplicate via agentapi");
+    } finally {
+      await dSvc.stop();
+      mockLsServer.closeAllConnections?.();
+      await new Promise((resolve) => mockLsServer.close(resolve));
+      await envSvc.cleanup();
+    }
   });
 });

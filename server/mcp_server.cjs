@@ -6,6 +6,7 @@ const http = require("node:http");
 const path = require("node:path");
 const readline = require("node:readline");
 const db = require("./db.cjs");
+const coordinatorLauncher = require("./coordinator_launcher.cjs");
 
 const SERVER_NAME = "agy_projects_mcp";
 const SERVER_VERSION = "1.0.0";
@@ -18,33 +19,129 @@ function getServerInfoCandidates() {
   ];
 }
 
-function notifySidecar(workspacePath, extra = {}) {
-  for (const infoPath of getServerInfoCandidates()) {
-    const info = db.readJsonSafe(infoPath, null);
-    if (!info || !info.port || !info.token) continue;
-    try {
-      const payload = JSON.stringify({ workspacePath: workspacePath || null, at: db.nowIso(), ...extra });
-      const req = http.request(
-        {
-          hostname: info.host || "127.0.0.1",
-          port: Number(info.port),
-          path: "/api/notify",
-          method: "POST",
-          timeout: 800,
-          headers: {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(payload),
-            "X-Sidecar-Token": info.token
+function callSidecarEndpoint(endpointPath, payloadObj, { timeoutMs = null } = {}) {
+  const rawDefaultTimeout = Number(process.env.AGY_SIDECAR_ENSURE_TIMEOUT_MS || 35000);
+  const defaultTimeoutMs = Number.isFinite(rawDefaultTimeout) && rawDefaultTimeout > 0 ? rawDefaultTimeout : 35000;
+  const parsedTimeout = Number(timeoutMs);
+  const effectiveTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : defaultTimeoutMs;
+  const payload = JSON.stringify(payloadObj || {});
+  const payloadBytes = Buffer.byteLength(payload);
+  const candidates = getServerInfoCandidates();
+
+  return (async () => {
+    for (const infoPath of candidates) {
+      const info = db.readJsonSafe(infoPath, null);
+      if (!info || !info.port || !info.token) continue;
+      if (info.pid !== undefined && info.pid !== null) {
+        const pidNum = Number(info.pid);
+        if (Number.isInteger(pidNum) && pidNum > 0) {
+          let pidAlive = true;
+          try {
+            process.kill(pidNum, 0);
+          } catch (kErr) {
+            if (kErr && kErr.code === "ESRCH") pidAlive = false;
           }
-        },
-        (res) => res.resume()
-      );
-      req.on("error", () => {});
-      req.write(payload);
-      req.end();
-      break;
-    } catch {}
-  }
+          if (!pidAlive) continue;
+        }
+      }
+
+      const attemptRes = await new Promise((resolve) => {
+        let settled = false;
+        const done = (val) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        };
+        try {
+          const req = http.request(
+            {
+              agent: false,
+              hostname: info.host || "127.0.0.1",
+              port: Number(info.port),
+              path: endpointPath,
+              method: "POST",
+              timeout: effectiveTimeoutMs,
+              headers: {
+                "Content-Type": "application/json",
+                "Content-Length": payloadBytes,
+                "Connection": "close",
+                "X-Sidecar-Token": info.token
+              }
+            },
+            (res) => {
+              let raw = "";
+              res.on("data", (chunk) => {
+                raw += chunk;
+              });
+              res.on("end", () => {
+                let parsed = null;
+                try {
+                  parsed = raw ? JSON.parse(raw) : null;
+                } catch {}
+                done({
+                  reachable: true,
+                  timedOut: false,
+                  statusCode: res.statusCode || 0,
+                  body: parsed,
+                  raw
+                });
+              });
+            }
+          );
+          req.on("timeout", () => {
+            req.destroy(Object.assign(new Error("Request timeout"), { code: "ETIMEDOUT" }));
+          });
+          req.on("error", (err) => {
+            const code = err?.code || "";
+            if (
+              code === "ECONNREFUSED" ||
+              code === "ENOENT" ||
+              code === "ECONNRESET" ||
+              code === "EHOSTUNREACH"
+            ) {
+              done({ retryNext: true });
+              return;
+            }
+            if (code === "ETIMEDOUT") {
+              done({
+                reachable: true,
+                timedOut: true,
+                statusCode: 0,
+                error: err.message || "Request timeout"
+              });
+              return;
+            }
+            done({
+              reachable: true,
+              timedOut: false,
+              statusCode: 0,
+              error: err.message || String(err)
+            });
+          });
+          req.write(payload);
+          req.end();
+        } catch (err) {
+          done({ retryNext: true, error: err?.message || String(err) });
+        }
+      });
+
+      if (attemptRes && attemptRes.retryNext) {
+        continue;
+      }
+      return attemptRes;
+    }
+    return { reachable: false, reason: "offline" };
+  })();
+}
+
+async function notifySidecar(workspacePath, extra = {}) {
+  try {
+    await callSidecarEndpoint(
+      "/api/notify",
+      { workspacePath: workspacePath || null, at: db.nowIso(), ...extra },
+      { timeoutMs: 800 }
+    );
+  } catch {}
 }
 
 function requireWorkspace(args = {}) {
@@ -81,7 +178,7 @@ const TOOLS = [
   {
     name: "create_project",
     description:
-      "Initialize or bind an AGY Project in <workspacePath>/.agy-project/, set standing instructions (<=16,000 chars), bind the Coordinator conversationId, and seed Day-1 onboarding suggestions.",
+      "Initialize or bind an AGY Project in <workspacePath>/.agy-project/, set standing instructions (<=16,000 chars), bind or auto-start a live Coordinator conversationId, and seed Day-1 onboarding suggestions.",
     inputSchema: {
       type: "object",
       properties: {
@@ -89,8 +186,16 @@ const TOOLS = [
         workspacePath: { type: "string", description: "Absolute workspace path." },
         goal: { type: "string", description: "1-line North Star objective for the project." },
         instructions: { type: "string", description: "Standing instructions (max 16,000 characters)." },
-        coordinatorConversationId: { type: "string", description: "Optional current conversationId to bind as the Project Coordinator." },
-        createDirIfMissing: { type: "boolean", description: "Create workspacePath directory if missing (default true)." }
+        coordinatorConversationId: { type: "string", description: "Optional conversationId to bind explicitly as the Project Coordinator." },
+        createDirIfMissing: { type: "boolean", description: "Create workspacePath directory if missing (default true)." },
+        autoStartCoordinator: {
+          type: "boolean",
+          description: "Automatically spawn and bind a dedicated live Coordinator conversation if none is bound (default true)."
+        },
+        bindCurrentAsCoordinator: {
+          type: "boolean",
+          description: "Bind the caller's current ANTIGRAVITY_CONVERSATION_ID as Coordinator instead of spawning a new session (default false)."
+        }
       },
       required: ["name", "workspacePath"]
     }
@@ -495,20 +600,146 @@ const SIDECAR_PILL_FIELDS = {
   sidecarPills: [PROJECT_HUB_PILL, SWARM_UI_PILL]
 };
 
-function executeTool(name, args = {}) {
+async function executeTool(name, args = {}) {
   switch (name) {
     case "create_project": {
+      const explicitRaw =
+        args.coordinatorConversationId !== undefined &&
+        args.coordinatorConversationId !== null &&
+        String(args.coordinatorConversationId).trim() !== ""
+          ? String(args.coordinatorConversationId).trim()
+          : "";
+      const bindCurrentRaw =
+        !explicitRaw && args.bindCurrentAsCoordinator
+          ? String(process.env.ANTIGRAVITY_CONVERSATION_ID || "").trim()
+          : "";
+      const explicitCoordId = explicitRaw || bindCurrentRaw || null;
+      if (explicitCoordId && !db.VALID_CONV_ID_RE.test(explicitCoordId)) {
+        throw new Error("Invalid coordinatorConversationId");
+      }
+
+      const rawWs = typeof args.workspacePath === "string" ? args.workspacePath.trim() : "";
+      const existingBefore = rawWs ? db.loadProjectConfig(path.resolve(rawWs)) : null;
+      const wasAlreadyBound = Boolean(existingBefore?.coordinatorConversationId);
+
       const created = db.createProject({
         name: args.name,
         workspacePath: args.workspacePath,
         goal: args.goal || "",
         instructions: args.instructions || "",
-        coordinatorConversationId: args.coordinatorConversationId || null,
+        coordinatorConversationId: explicitCoordId,
         createDirIfMissing: args.createDirIfMissing !== false
       });
-      notifySidecar(created.workspacePath);
+
+      const shouldAutoSpawn =
+        args.autoStartCoordinator !== false &&
+        !created.config.coordinatorConversationId &&
+        created.config.status === "active";
+
+      let coordinatorStatus = "skipped";
+      let coordinatorAlreadyBound = false;
+      let coordinatorSpawned = false;
+      let coordinatorError = null;
+      let spawnFailed = false;
+      let timedOut = false;
+      let ensureSpawned = false;
+
+      if (shouldAutoSpawn) {
+        const hostProjectId = process.env.ANTIGRAVITY_PROJECT_ID?.trim() || null;
+        const hostConversationId = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim() || null;
+        const sidecarRes = await callSidecarEndpoint("/api/coordinator/ensure", {
+          workspacePath: created.workspacePath,
+          projectId: created.config.projectId,
+          autoSpawn: true,
+          hostProjectId,
+          hostConversationId
+        });
+
+        if (sidecarRes.reachable) {
+          if (sidecarRes.timedOut) {
+            coordinatorStatus = "timed_out";
+            timedOut = true;
+            coordinatorError = sidecarRes.error || "Sidecar /api/coordinator/ensure timed out.";
+          } else if (sidecarRes.statusCode >= 200 && sidecarRes.statusCode < 300 && sidecarRes.body?.ok) {
+            if (sidecarRes.body.spawned) {
+              coordinatorStatus = "spawned";
+              coordinatorSpawned = true;
+              ensureSpawned = true;
+            } else if (sidecarRes.body.alreadyBound) {
+              coordinatorStatus = "already_bound";
+              coordinatorAlreadyBound = true;
+            }
+          } else {
+            // Reachable daemon returned 502/409/error -> NEVER fall back to duplicate direct spawn
+            timedOut = Boolean(sidecarRes.body?.timedOut);
+            spawnFailed = Boolean(sidecarRes.body?.spawnFailed);
+            coordinatorStatus = timedOut ? "timed_out" : "spawn_failed";
+            coordinatorError =
+              sidecarRes.body?.error ||
+              sidecarRes.error ||
+              `Sidecar /api/coordinator/ensure failed (${sidecarRes.statusCode || 502}).`;
+          }
+        } else {
+          const canDirectSpawn = Boolean(
+            process.env.ANTIGRAVITY_AGENTAPI_EXE?.trim() ||
+              (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN)
+          );
+          if (canDirectSpawn) {
+            try {
+              const directRes = await coordinatorLauncher.ensureCoordinatorBound(created.workspacePath, {
+                autoSpawn: true,
+                hostProjectId,
+                hostConversationId
+              });
+              if (directRes?.spawned) {
+                coordinatorStatus = "spawned";
+                coordinatorSpawned = true;
+                ensureSpawned = true;
+              } else if (directRes?.alreadyBound) {
+                coordinatorStatus = "already_bound";
+                coordinatorAlreadyBound = true;
+              } else {
+                timedOut = Boolean(directRes?.timedOut);
+                spawnFailed = Boolean(directRes?.spawnFailed);
+                coordinatorStatus = timedOut ? "timed_out" : "spawn_failed";
+                coordinatorError = directRes?.error || "Failed to start Coordinator conversation.";
+              }
+            } catch (directErr) {
+              coordinatorStatus = "spawn_failed";
+              coordinatorError = directErr?.message || String(directErr);
+            }
+          } else {
+            coordinatorStatus = "unavailable";
+            coordinatorError = "Sidecar daemon offline and Antigravity LS env unavailable.";
+          }
+        }
+      }
+
+      if (explicitCoordId) {
+        coordinatorStatus = "bound_explicit";
+        coordinatorAlreadyBound = false;
+        coordinatorSpawned = false;
+        coordinatorError = null;
+        spawnFailed = false;
+        timedOut = false;
+      } else if (wasAlreadyBound && !ensureSpawned) {
+        coordinatorStatus = "already_bound";
+        coordinatorAlreadyBound = true;
+        coordinatorSpawned = false;
+      }
+
+      await notifySidecar(created.workspacePath);
+      const freshConfig = db.loadProjectConfig(created.workspacePath) || created.config;
       return {
         ...created,
+        config: freshConfig,
+        coordinatorConversationId: freshConfig.coordinatorConversationId || null,
+        coordinatorSpawned,
+        coordinatorAlreadyBound,
+        coordinatorStatus,
+        coordinatorError,
+        spawnFailed,
+        timedOut,
         ...SIDECAR_PILL_FIELDS
       };
     }
@@ -776,8 +1007,9 @@ function sendRpc(obj) {
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let rpcQueue = Promise.resolve();
 
-rl.on("line", (line) => {
+async function handleRpcLine(line) {
   const trimmed = line.trim();
   if (!trimmed) return;
 
@@ -913,7 +1145,7 @@ rl.on("line", (line) => {
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
       try {
-        const out = executeTool(toolName, toolArgs);
+        const out = await executeTool(toolName, toolArgs);
         return sendRpc({
           jsonrpc: "2.0",
           id,
@@ -946,4 +1178,18 @@ rl.on("line", (line) => {
       error: { code: -32603, message: err.message || "Internal MCP error" }
     });
   }
+}
+
+rl.on("line", (line) => {
+  rpcQueue = rpcQueue
+    .then(() => handleRpcLine(line))
+    .catch((err) => {
+      try {
+        process.stderr.write(`mcp_server rpcQueue error: ${err?.message || err}\n`);
+      } catch {}
+    });
+});
+
+rl.on("close", () => {
+  rpcQueue.catch(() => {});
 });
