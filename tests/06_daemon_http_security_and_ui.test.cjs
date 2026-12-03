@@ -981,4 +981,269 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     });
     assert.equal(syntaxCheck.status, 0, `ui.js ES module check failed: ${syntaxCheck.stderr || syntaxCheck.stdout}`);
   });
+  await t.test("Cross-site iframe SameSite=Lax gateway 401 asset recovery, native no-op, error UX, and safe reload", async () => {
+    const htmlRes = await daemon.request("GET", "/ui.html?token=gap09-suite-secret-token");
+    assert.equal(htmlRes.status, 200);
+    const csp = htmlRes.headers["content-security-policy"] || "";
+    const nonce = csp.match(/script-src 'self' 'nonce-([A-Za-z0-9+/=]+)'/)?.[1];
+    assert.ok(nonce, "Missing nonce in CSP");
+    const m = htmlRes.body.match(new RegExp(`<script nonce="${nonce.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}">([\\s\\S]*?)<\\/script>`));
+    assert.ok(m && m[1], "Missing nonced inline bootstrap script in /ui.html");
+    const bootstrapCode = m[1];
+
+    function makeBootstrapSandbox({ fetchImpl, readyState = "loading" }) {
+      const docListeners = new Map();
+      const winListeners = new Map();
+      const appended = [];
+      const replayedMessages = [];
+      const createdPolicies = [];
+      const loadingEl = {
+        id: "initial-loading",
+        hidden: false,
+        attrs: { "aria-busy": "true" },
+        textContent: "Loading Project Hub…",
+        removeAttribute(k) { delete this.attrs[k]; }
+      };
+      let replacedUrl = null;
+
+      function addL(map, type, fn) {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type).add(fn);
+      }
+      function rmL(map, type, fn) {
+        map.get(type)?.delete(fn);
+      }
+      function emit(map, type, ev) {
+        for (const fn of [...(map.get(type) || [])]) fn(ev);
+      }
+
+      const sandbox = {
+        URL,
+        Promise,
+        Error,
+        MessageEvent: class MessageEvent {
+          constructor(type, init = {}) {
+            this.type = type;
+            this.data = init.data;
+          }
+        },
+        fetch: fetchImpl,
+        location: { href: `http://127.0.0.1:${daemon.port}/ui.html?token=${daemon.token}` },
+        history: { replaceState: (_s, _t, u) => { replacedUrl = u; } },
+        trustedTypes: {
+          createPolicy(name, rules) {
+            createdPolicies.push(name);
+            return {
+              createScript(s) {
+                return { __trustedScript: true, value: rules.createScript(s) };
+              }
+            };
+          }
+        },
+        addEventListener: (t, fn) => addL(winListeners, t, fn),
+        removeEventListener: (t, fn) => rmL(winListeners, t, fn),
+        dispatchEvent: (ev) => {
+          replayedMessages.push(ev.data);
+          emit(winListeners, ev.type, ev);
+          return true;
+        },
+        document: {
+          readyState,
+          head: {
+            appendChild(el) {
+              appended.push(el);
+              if (el.tagName === "SCRIPT" && el.attrs["data-agy-fallback"] === "/preload.js") {
+                sandbox.sidecar = { ready: true };
+              }
+              if (el.tagName === "SCRIPT" && el.attrs["data-agy-fallback"] === "/ui.js") {
+                sandbox.__AGY_PROJECT_HUB_BOOTED__ = true;
+              }
+              return el;
+            }
+          },
+          documentElement: null,
+          createElement(tag) {
+            return {
+              tagName: tag.toUpperCase(),
+              nonce: "",
+              type: "",
+              attrs: {},
+              textContent: "",
+              setAttribute(k, v) { this.attrs[k] = String(v); },
+              getAttribute(k) { return this.attrs[k] ?? null; }
+            };
+          },
+          getElementById(id) {
+            return id === "initial-loading" ? loadingEl : null;
+          },
+          querySelector() {
+            return null;
+          },
+          addEventListener: (t, fn) => addL(docListeners, t, fn)
+        }
+      };
+      sandbox.document.documentElement = sandbox.document.head;
+      sandbox.window = sandbox;
+
+      return {
+        sandbox,
+        appended,
+        replayedMessages,
+        createdPolicies,
+        loadingEl,
+        getReplacedUrl: () => replacedUrl,
+        emitDoc: (type, ev) => emit(docListeners, type, ev),
+        emitWin: (type, ev) => emit(winListeners, type, ev)
+      };
+    }
+
+    // 1. Cross-site iframe 401 failure -> authenticated X-Sidecar-Token recovery + Trusted Types + message replay
+    const fetchedPaths = [];
+    const expectedCss = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.css"), "utf8");
+    const sb1 = makeBootstrapSandbox({
+      fetchImpl: async (reqPath, opts = {}) => {
+        const hdrTok = opts.headers && (opts.headers["X-Sidecar-Token"] || opts.headers["x-sidecar-token"]);
+        if (hdrTok !== daemon.token) {
+          return { ok: false, status: 401, text: async () => "unauthorized" };
+        }
+        fetchedPaths.push(reqPath);
+        const r = await daemon.request("GET", reqPath);
+        return { ok: r.status === 200, status: r.status, text: async () => r.body };
+      }
+    });
+    vm.runInNewContext(bootstrapCode, sb1.sandbox);
+    assert.equal(sb1.getReplacedUrl(), `http://127.0.0.1:${daemon.port}/ui.html`, "Bootstrap must strip ?token= from URL");
+
+    // Simulate gateway 401 errors on static tags + early host postMessages
+    sb1.emitDoc("error", { target: { tagName: "LINK", getAttribute: (k) => (k === "href" ? "/ui.css" : null) } });
+    sb1.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/preload.js" : null) } });
+    sb1.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/ui.js" : null) } });
+    sb1.emitWin("message", { data: { type: "theme-change", payload: { cssVariables: { "--background": "#0d1117" } } } });
+    sb1.emitWin("message", { data: { type: "workspace-change", payload: { workspaceUris: ["file:///tmp/ws"] } } });
+
+    sb1.sandbox.document.readyState = "interactive";
+    sb1.emitDoc("DOMContentLoaded", {});
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.deepEqual(new Set(fetchedPaths), new Set(["/ui.css", "/preload.js", "/ui.js"]));
+    assert.deepEqual(sb1.createdPolicies, ["agy-sidecar-bootstrap"]);
+
+    const styleEl = sb1.appended.find((el) => el.tagName === "STYLE");
+    const scriptEls = sb1.appended.filter((el) => el.tagName === "SCRIPT");
+    assert.ok(styleEl, "Fallback <style> must be appended for /ui.css");
+    assert.equal(styleEl.nonce, nonce);
+    assert.equal(styleEl.attrs.nonce, nonce);
+    assert.equal(styleEl.textContent, expectedCss);
+
+    assert.equal(scriptEls.length, 2, "Must inject both /preload.js and /ui.js");
+    assert.equal(scriptEls[0].attrs["data-agy-fallback"], "/preload.js");
+    assert.equal(scriptEls[0].type, "");
+    assert.equal(scriptEls[0].nonce, nonce);
+    assert.equal(scriptEls[0].textContent.__trustedScript, true);
+    assert.equal(scriptEls[1].attrs["data-agy-fallback"], "/ui.js");
+    assert.equal(scriptEls[1].type, "module");
+    assert.equal(scriptEls[1].nonce, nonce);
+    assert.equal(scriptEls[1].textContent.__trustedScript, true);
+    assert.equal(sb1.replayedMessages.length, 2, "Early theme-change and workspace-change messages must be replayed");
+
+    // 2. Native load (top-level / cookie-enabled) -> zero fallback fetches or injected elements
+    const nativeFetches = [];
+    const sb2 = makeBootstrapSandbox({
+      fetchImpl: async (reqPath) => {
+        nativeFetches.push(reqPath);
+        return { ok: true, status: 200, text: async () => "" };
+      }
+    });
+    vm.runInNewContext(bootstrapCode, sb2.sandbox);
+    sb2.sandbox.sidecar = { ready: true };
+    sb2.sandbox.__AGY_PROJECT_HUB_BOOTED__ = true;
+    sb2.emitDoc("load", { target: { tagName: "LINK", getAttribute: (k) => (k === "href" ? "/ui.css" : null) } });
+    sb2.emitDoc("load", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/preload.js" : null) } });
+    sb2.emitDoc("load", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/ui.js" : null) } });
+    sb2.sandbox.document.readyState = "interactive";
+    sb2.emitDoc("DOMContentLoaded", {});
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(nativeFetches.length, 0, "Native cookie-enabled load must not trigger duplicate fallback fetches");
+    assert.equal(sb2.appended.length, 0, "Native load must not inject fallback elements");
+
+    // 3. Authenticated fallback failure surfaces error in #initial-loading instead of spinning forever (zero unhandled rejections)
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const sb3 = makeBootstrapSandbox({
+        fetchImpl: async () => ({ ok: false, status: 500, text: async () => "server error" })
+      });
+      vm.runInNewContext(bootstrapCode, sb3.sandbox);
+      sb3.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/preload.js" : null) } });
+      sb3.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/ui.js" : null) } });
+      sb3.sandbox.document.readyState = "interactive";
+      sb3.emitDoc("DOMContentLoaded", {});
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(sb3.loadingEl.attrs["aria-busy"], undefined);
+      assert.match(sb3.loadingEl.textContent, /Failed to load Project Hub UI/i);
+
+      // 4. /preload.js 500 failure must NOT block /ui.js from booting, and early theme vars must still be preserved
+      const sb4 = makeBootstrapSandbox({
+        fetchImpl: async (reqPath, opts = {}) => {
+          const hdrTok = opts.headers && (opts.headers["X-Sidecar-Token"] || opts.headers["x-sidecar-token"]);
+          if (hdrTok !== daemon.token) return { ok: false, status: 401, text: async () => "unauthorized" };
+          if (reqPath === "/preload.js") return { ok: false, status: 500, text: async () => "preload down" };
+          const r = await daemon.request("GET", reqPath);
+          return { ok: r.status === 200, status: r.status, text: async () => r.body };
+        }
+      });
+      vm.runInNewContext(bootstrapCode, sb4.sandbox);
+      sb4.emitWin("message", { data: { type: "theme-change", payload: { cssVariables: { "--background": "#11161c" } } } });
+      sb4.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/preload.js" : null) } });
+      sb4.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/ui.js" : null) } });
+      sb4.sandbox.document.readyState = "interactive";
+      sb4.emitDoc("DOMContentLoaded", {});
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(sb4.sandbox.__AGY_PROJECT_HUB_BOOTED__, true, "/ui.js must still boot even if /preload.js returns 500");
+      assert.equal(sb4.sandbox.__AGY_EARLY_THEME_VARS__?.["--background"], "#11161c");
+
+      // 5. Boot watchdog surfaces error in #initial-loading when async /ui.js module throws before setting __AGY_PROJECT_HUB_BOOTED__
+      const watchdogTimers = [];
+      const sb5 = makeBootstrapSandbox({
+        fetchImpl: async (reqPath) => ({ ok: true, status: 200, text: async () => (reqPath === "/ui.js" ? "throw new Error('boom')" : "") })
+      });
+      sb5.sandbox.setTimeout = (fn) => { watchdogTimers.push(fn); return watchdogTimers.length; };
+      sb5.sandbox.document.head.appendChild = (el) => {
+        sb5.appended.push(el);
+        // Simulate async module crash: do NOT set __AGY_PROJECT_HUB_BOOTED__, emit window error instead
+        if (el.tagName === "SCRIPT" && el.attrs["data-agy-fallback"] === "/ui.js") {
+          sb5.emitWin("error", { error: new Error("UI_CRASH_BEFORE_BOOT"), message: "UI_CRASH_BEFORE_BOOT" });
+        }
+        return el;
+      };
+      vm.runInNewContext(bootstrapCode, sb5.sandbox);
+      sb5.sandbox.sidecar = { ready: true };
+      sb5.emitDoc("load", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/preload.js" : null) } });
+      sb5.emitDoc("error", { target: { tagName: "SCRIPT", getAttribute: (k) => (k === "src" ? "/ui.js" : null) } });
+      sb5.sandbox.document.readyState = "interactive";
+      sb5.emitDoc("DOMContentLoaded", {});
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(watchdogTimers.length >= 1, "Boot watchdog timer must be armed after /ui.js fallback injection");
+      for (const fn of watchdogTimers) fn();
+      assert.equal(sb5.loadingEl.attrs["aria-busy"], undefined);
+      assert.match(sb5.loadingEl.textContent, /UI_CRASH_BEFORE_BOOT/);
+
+      assert.equal(unhandled.length, 0, `Bootstrap must never emit unhandled promise rejections, got: ${unhandled.join("; ")}`);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    // 6. ui.js boot marker & cross-site/cookie-safe reload invariants
+    const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
+    const bootMarkerIdx = uiJs.indexOf("window.__AGY_PROJECT_HUB_BOOTED__ = true;");
+    const initialRefreshIdx = uiJs.lastIndexOf("refreshState(false)");
+    assert.ok(bootMarkerIdx > 0 && initialRefreshIdx > bootMarkerIdx, "Boot marker must be set after synchronous setup right before top-level refreshState(false)");
+    assert.ok(bootMarkerIdx > 1000, "Boot marker must not be set on line 1 before synchronous top-level initialization completes");
+    assert.ok(uiJs.includes('function reloadPageSafely(reason = "hot-reload")'));
+    assert.ok(uiJs.includes('reloadPageSafely("auth")'));
+    assert.ok(uiJs.includes('reloadPageSafely("hot-reload")'));
+    assert.ok(uiJs.includes('fetchWithTimeout("/ui.html", { headers: buildAuthHeaders(false), cache: "no-store" }'));
+  });
+
 });

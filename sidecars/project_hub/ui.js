@@ -82,9 +82,15 @@ function computeRelativeLuminance({ r, g, b }) {
 }
 
 function detectHostThemePolarity(explicitVars) {
+  const earlyVars =
+    !explicitVars && window.__AGY_EARLY_THEME_VARS__ && typeof window.__AGY_EARLY_THEME_VARS__ === "object"
+      ? window.__AGY_EARLY_THEME_VARS__
+      : null;
   const rawBg =
     (explicitVars && typeof explicitVars["--background"] === "string" && explicitVars["--background"].trim()) ||
-    getComputedStyle(document.documentElement).getPropertyValue("--background").trim();
+    getComputedStyle(document.documentElement).getPropertyValue("--background").trim() ||
+    (earlyVars && typeof earlyVars["--background"] === "string" && earlyVars["--background"].trim()) ||
+    "";
   const rgb = parseCssColorToRgb(rawBg);
   if (!rgb) return "";
   return computeRelativeLuminance(rgb) < 0.3 ? "dark" : "light";
@@ -352,7 +358,7 @@ async function refreshSidecarToken() {
   if (refreshTokenPromise) return refreshTokenPromise;
   refreshTokenPromise = (async () => {
     try {
-      const res = await fetchWithTimeout("/ui.html", { cache: "no-store" }, 5000);
+      const res = await fetchWithTimeout("/ui.html", { headers: buildAuthHeaders(false), cache: "no-store" }, 5000);
       if (!res.ok) return "";
       const html = await res.text();
       const m = html.match(/window\.__SIDECAR_TOKEN__\s*=\s*("[^"]+")/);
@@ -409,7 +415,7 @@ async function api(pathname, body, opts) {
         try {
           window.name = `__agy_reload_ts:${nowMs}`;
         } catch {}
-        window.location.reload();
+        reloadPageSafely("auth");
       }
     }
   }
@@ -2437,7 +2443,10 @@ function renderTabById(tabId) {
 function renderAll() {
   try {
     const initialLoadingEl = document.getElementById("initial-loading");
-    if (initialLoadingEl) initialLoadingEl.hidden = true;
+    if (initialLoadingEl) {
+      initialLoadingEl.hidden = true;
+      initialLoadingEl.removeAttribute("aria-busy");
+    }
 
     const switcher = document.getElementById("project-switcher");
     if (switcher) {
@@ -5367,6 +5376,30 @@ registerFormHandler("form-snapshot", async () => {
 });
 
 // ---------- Short-Lived Versioned HTTP Polling & UI Asset Hot-Reload ----------
+let reloadProbeInFlight = false;
+function reloadPageSafely(reason = "hot-reload") {
+  if (reloadProbeInFlight) return;
+  reloadProbeInFlight = true;
+  const isAuth = reason === "auth";
+  const fallbackMsg = isAuth
+    ? "Project Hub session expired — reopen the panel to reconnect."
+    : "Project Hub UI updated — reopen the panel to load the latest version.";
+  fetchWithTimeout("/ui.html", { cache: "no-store" }, 4000)
+    .then((res) => {
+      if (res.ok) {
+        try { window.location.reload(); } catch {}
+      } else {
+        showToast(fallbackMsg, isAuth);
+      }
+    })
+    .catch(() => {
+      if (isAuth) showToast(fallbackMsg, true);
+    })
+    .finally(() => {
+      reloadProbeInFlight = false;
+    });
+}
+
 function checkUiAssetHotReload(nextMtime) {
   const m = Number(nextMtime || 0);
   if (!m) return;
@@ -5376,7 +5409,7 @@ function checkUiAssetHotReload(nextMtime) {
   }
   if (m > loadedUiAssetMtimeMs) {
     loadedUiAssetMtimeMs = m;
-    try { window.location.reload(); } catch {}
+    reloadPageSafely("hot-reload");
   }
 }
 
@@ -5627,6 +5660,9 @@ function syncWorkingTimer() {
     stopWorkingTimer();
   }
 }
+
+// Mark UI module fully initialized only after all synchronous top-level setup succeeds
+window.__AGY_PROJECT_HUB_BOOTED__ = true;
 
 // Defer first renderAll() until initial refreshState(false) settles so #initial-loading prevents Welcome Card CLS flicker
 refreshState(false)
