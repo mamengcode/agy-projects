@@ -1,6 +1,8 @@
 "use strict";
 
 const fs = require("node:fs");
+const http = require("node:http");
+const https = require("node:https");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { execFile } = require("node:child_process");
@@ -21,6 +23,253 @@ function extractNewConversationId(agentRes) {
     agentRes.response?.newConversation?.conversationId ||
     null
   );
+}
+
+function getConversationServiceStatus(env = process.env) {
+  const lsAddress = typeof env?.ANTIGRAVITY_LS_ADDRESS === "string" ? env.ANTIGRAVITY_LS_ADDRESS.trim() : "";
+  const csrfToken = typeof env?.ANTIGRAVITY_CSRF_TOKEN === "string" ? env.ANTIGRAVITY_CSRF_TOKEN.trim() : "";
+  const agentApiExe = typeof env?.ANTIGRAVITY_AGENTAPI_EXE === "string" ? env.ANTIGRAVITY_AGENTAPI_EXE.trim() : "";
+  const hasLsAddress = Boolean(lsAddress);
+  const hasCsrfToken = Boolean(csrfToken);
+  const available = hasLsAddress && hasCsrfToken;
+  return {
+    available,
+    hasLsAddress,
+    hasCsrfToken,
+    hasAgentApiExe: Boolean(agentApiExe),
+    preferredMethod: available ? "ConversationService/CreateConversation" : "agentapi new-conversation"
+  };
+}
+
+function callConversationService(method, payload = {}, opts = {}) {
+  const safeOpts = opts && typeof opts === "object" && !Array.isArray(opts) ? opts : {};
+  const env = safeOpts.env || process.env;
+  const lsAddress = typeof env?.ANTIGRAVITY_LS_ADDRESS === "string" ? env.ANTIGRAVITY_LS_ADDRESS.trim() : "";
+  const csrfToken = typeof env?.ANTIGRAVITY_CSRF_TOKEN === "string" ? env.ANTIGRAVITY_CSRF_TOKEN.trim() : "";
+  if (!lsAddress || !csrfToken) {
+    return Promise.resolve({
+      ok: false,
+      unavailable: true,
+      timedOut: false,
+      statusCode: 0,
+      json: null,
+      error: "ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is not set."
+    });
+  }
+
+  let parsedUrl;
+  try {
+    const base = /^[a-z]+:\/\//i.test(lsAddress) ? lsAddress : `http://${lsAddress}`;
+    parsedUrl = new URL(`/product.v1.ConversationService/${method}`, base);
+  } catch (err) {
+    return Promise.resolve({
+      ok: false,
+      unavailable: true,
+      timedOut: false,
+      statusCode: 0,
+      json: null,
+      error: `Invalid ANTIGRAVITY_LS_ADDRESS: ${err.message}`
+    });
+  }
+
+  const bodyStr = JSON.stringify(payload && typeof payload === "object" ? payload : {});
+  const rawTimeout = Number(safeOpts.timeoutMs || process.env.AGY_AGENTAPI_TIMEOUT_MS || 15000);
+  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 15000;
+  const transport = parsedUrl.protocol === "https:" ? https : http;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    try {
+      const req = transport.request(
+        {
+          agent: false,
+          hostname: parsedUrl.hostname,
+          port: parsedUrl.port ? Number(parsedUrl.port) : parsedUrl.protocol === "https:" ? 443 : 80,
+          path: parsedUrl.pathname + parsedUrl.search,
+          method: "POST",
+          timeout: timeoutMs,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(bodyStr),
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrfToken,
+            "Connection": "close"
+          }
+        },
+        (res) => {
+          let raw = "";
+          res.on("data", (chunk) => {
+            raw += chunk;
+          });
+          res.on("end", () => {
+            let parsed = null;
+            try {
+              parsed = raw ? JSON.parse(raw) : null;
+            } catch {}
+            const statusCode = res.statusCode || 0;
+            const ok = statusCode >= 200 && statusCode < 300 && !(parsed && parsed.error);
+            const errMsg =
+              (parsed && (parsed.message || parsed.error || parsed.code)) ||
+              (!ok ? `ConversationService/${method} failed (HTTP ${statusCode})` : null);
+            done({
+              ok,
+              unavailable: false,
+              timedOut: false,
+              statusCode,
+              stdout: raw,
+              json: parsed,
+              ...(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}),
+              ...(errMsg ? { error: String(errMsg) } : {})
+            });
+          });
+        }
+      );
+
+      req.on("timeout", () => {
+        req.destroy(Object.assign(new Error(`ConversationService/${method} timed out after ${timeoutMs}ms`), { code: "ETIMEDOUT" }));
+      });
+      req.on("error", (err) => {
+        const timedOut = Boolean(err && (err.code === "ETIMEDOUT" || /timed out/i.test(err.message || "")));
+        done({
+          ok: false,
+          unavailable: false,
+          timedOut,
+          statusCode: 0,
+          json: null,
+          code: err?.code ?? null,
+          error: err?.message || String(err)
+        });
+      });
+
+      req.write(bodyStr);
+      req.end();
+    } catch (err) {
+      done({
+        ok: false,
+        unavailable: false,
+        timedOut: false,
+        statusCode: 0,
+        json: null,
+        error: err?.message || String(err)
+      });
+    }
+  });
+}
+
+async function createConversationViaService(
+  { title = null, projectId = null, environmentId = null, model = null, tags = null, prompt = null } = {},
+  opts = {}
+) {
+  const payload = {};
+  if (typeof title === "string" && title.trim()) payload.title = title.trim();
+  if (typeof projectId === "string" && projectId.trim()) payload.projectId = projectId.trim();
+  if (typeof environmentId === "string" && environmentId.trim()) payload.environmentId = environmentId.trim();
+  if (typeof model === "string" && model.trim()) payload.model = model.trim();
+  if (Array.isArray(tags) && tags.length > 0) {
+    const cleanTags = tags.map((t) => String(t || "").trim()).filter(Boolean);
+    if (cleanTags.length > 0) payload.tags = cleanTags;
+  }
+  if (typeof prompt === "string" && prompt.trim()) {
+    payload.prompt = [{ text: prompt }];
+  } else if (Array.isArray(prompt) && prompt.length > 0) {
+    payload.prompt = prompt;
+  }
+
+  const res = await callConversationService("CreateConversation", payload, opts);
+  if (!res.ok) return res;
+  const conversationId = extractNewConversationId(res);
+  return {
+    ...res,
+    conversationId: conversationId || null,
+    method: "ConversationService/CreateConversation"
+  };
+}
+
+async function deleteConversationViaService(conversationId, opts = {}) {
+  const cid = typeof conversationId === "string" ? conversationId.trim() : "";
+  if (!cid || !db.VALID_CONV_ID_RE.test(cid)) {
+    return { ok: false, unavailable: false, timedOut: false, statusCode: 400, error: "Invalid conversationId" };
+  }
+  return callConversationService("DeleteConversation", { conversationId: cid }, opts);
+}
+
+async function createConversation(
+  { title = null, projectId = null, environmentId = null, model = null, tags = null, prompt = null, allowEmptyPrompt = false } = {},
+  opts = {}
+) {
+  const safeOpts = opts && typeof opts === "object" && !Array.isArray(opts) ? opts : {};
+  const promptText = typeof prompt === "string" ? prompt : "";
+  const hasPrompt = Boolean(promptText.trim() || (Array.isArray(prompt) && prompt.length > 0));
+  const status = getConversationServiceStatus(safeOpts.env || process.env);
+
+  let serviceError = null;
+  if (status.available && safeOpts.forceAgentApi !== true) {
+    const svcRes = await createConversationViaService(
+      { title, projectId, environmentId, model, tags, prompt: hasPrompt ? prompt : null },
+      safeOpts
+    );
+    if (svcRes.ok && svcRes.conversationId && db.VALID_CONV_ID_RE.test(String(svcRes.conversationId))) {
+      return {
+        ...svcRes,
+        ok: true,
+        conversationId: String(svcRes.conversationId),
+        method: "ConversationService/CreateConversation"
+      };
+    }
+    serviceError = svcRes.error || "ConversationService/CreateConversation returned no valid conversationId.";
+    if (svcRes.timedOut || (allowEmptyPrompt && !hasPrompt)) {
+      return {
+        ...svcRes,
+        ok: false,
+        timedOut: Boolean(svcRes.timedOut),
+        spawnFailed: false,
+        error: serviceError,
+        method: "ConversationService/CreateConversation"
+      };
+    }
+  } else if (allowEmptyPrompt && !hasPrompt) {
+    return {
+      ok: false,
+      unavailable: true,
+      timedOut: false,
+      spawnFailed: false,
+      error: "ConversationService is unavailable and prompt is empty."
+    };
+  }
+
+  const args = ["new-conversation"];
+  if (typeof title === "string" && title.trim()) {
+    args.push("--title", title.trim());
+  }
+  if (typeof model === "string" && model.trim()) {
+    args.push(`--model=${model.trim()}`);
+  }
+  const finalPrompt =
+    typeof prompt === "string"
+      ? prompt
+      : Array.isArray(prompt)
+        ? prompt.map((p) => (p && typeof p.text === "string" ? p.text : "")).filter(Boolean).join("\n")
+        : "";
+  args.push(finalPrompt);
+
+  const agentRes = await runAgentApi(args, {
+    projectId: projectId || null,
+    cwd: safeOpts.cwd || undefined,
+    timeoutMs: safeOpts.timeoutMs || undefined
+  });
+  const extractedId = agentRes && agentRes.ok ? extractNewConversationId(agentRes) : null;
+  return {
+    ...agentRes,
+    ...(extractedId ? { conversationId: String(extractedId) } : {}),
+    method: "agentapi new-conversation",
+    ...(serviceError ? { fallbackFrom: "ConversationService/CreateConversation", serviceError } : {})
+  };
 }
 
 function resolveCoordinatorModelArg(cfg) {
@@ -265,7 +514,7 @@ function buildCoordinatorBootstrapPrompt(cfg, absWs) {
     `Dispatch Rule: Before acting on any [PROJECT HUB DISPATCH id=... nonce=...] message, ALWAYS call claim_hub_dispatch(workspacePath=${JSON.stringify(absWs)}, dispatchId, nonce) first and perform only its returned structured Swarm action.`
   );
   parts.push(
-    "On Turn 1, greet the user concisely and summarize any Day-1 onboarding suggestions returned by get_project_overview."
+    "On Turn 1, greet the user concisely and summarize any Day-1 onboarding suggestions returned by get_project_overview. Use the native ask_question tool (recommended option first) whenever presenting multiple-choice decisions, scoping tradeoffs, or next-step options (fall back to plain text only for trivial yes/no or open-ended questions, or if ask_question is unavailable/cancelled)."
   );
   return parts.join("\n\n");
 }
@@ -342,13 +591,17 @@ async function ensureCoordinatorBound(
         timeoutMs: 1500
       });
 
-      const args = ["new-conversation", "--title", `${cfg.name} Coordinator`];
-      if (modelArg) args.push(`--model=${modelArg}`);
-      args.push(bootstrapPrompt);
-      const agentRes = await runAgentApi(args, {
-        projectId: effectiveHostProjectId,
-        cwd: absWs
-      });
+      const agentRes = await createConversation(
+        {
+          title: `${cfg.name} Coordinator`,
+          projectId: effectiveHostProjectId,
+          model: modelArg,
+          prompt: bootstrapPrompt
+        },
+        {
+          cwd: absWs
+        }
+      );
       if (!agentRes.ok) {
         return {
           ok: false,
@@ -371,7 +624,7 @@ async function ensureCoordinatorBound(
           coordinatorStatus: "spawn_failed",
           spawnFailed: false,
           timedOut: false,
-          error: "agentapi new-conversation returned no valid conversationId."
+          error: `${agentRes.method || "Coordinator launcher"} returned no valid conversationId.`
         };
       }
 
@@ -390,6 +643,7 @@ async function ensureCoordinatorBound(
         coordinatorStatus: "spawned",
         coordinatorConversationId: String(newCoordId),
         projectId: cfg.projectId,
+        spawnMethod: agentRes.method || "agentapi new-conversation"
       };
     },
     { timeoutMs: 28000 }
@@ -407,6 +661,11 @@ async function ensureCoordinatorBound(
 
 module.exports = {
   extractNewConversationId,
+  getConversationServiceStatus,
+  callConversationService,
+  createConversationViaService,
+  deleteConversationViaService,
+  createConversation,
   resolveCoordinatorModelArg,
   runAgentApi,
   resolveHostProjectId,

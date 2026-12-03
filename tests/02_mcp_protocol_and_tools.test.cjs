@@ -633,6 +633,64 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
         await new Promise((resolve) => slowServer.close(resolve));
       }
 
+      // 5. Offline sidecar + ANTIGRAVITY_LS_ADDRESS/CSRF -> direct ConversationService/CreateConversation spawn
+      fs.rmSync(path.join(subEnv.sharedData, "server_info.json"), { force: true });
+      const { spawn } = require("node:child_process");
+      const lsReqs = [];
+      const mockLs = http.createServer((req, res) => {
+        let raw = "";
+        req.on("data", (c) => (raw += c));
+        req.on("end", () => {
+          lsReqs.push({ url: req.url, headers: req.headers, body: raw ? JSON.parse(raw) : null });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ conversation: { id: "conv-mcp-ls-svc-1" } }));
+        });
+      });
+      await new Promise((resolve) => mockLs.listen(0, "127.0.0.1", resolve));
+      const mockLsPort = mockLs.address().port;
+      try {
+        const wsDirectSvc = subEnv.makeWorkspace("mcp-direct-convsvc");
+        const rDirectSvc = await new Promise((resolve, reject) => {
+          const proc = spawn(process.execPath, [path.join(subEnv.REPO_ROOT, "server", "mcp_server.cjs")], {
+            env: subEnv.childEnv({
+              ANTIGRAVITY_AGENTAPI_EXE: "",
+              ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${mockLsPort}`,
+              ANTIGRAVITY_CSRF_TOKEN: "mcp-csrf-tok",
+              ANTIGRAVITY_PROJECT_ID: "host-proj-ls-mcp"
+            }),
+            stdio: ["pipe", "pipe", "pipe"]
+          });
+          let stdout = "";
+          let stderr = "";
+          proc.stdout.on("data", (c) => (stdout += c));
+          proc.stderr.on("data", (c) => (stderr += c));
+          proc.on("error", reject);
+          proc.on("close", (code) => {
+            if (code !== 0) return reject(new Error(`mcp_server exited ${code}: ${stderr}`));
+            resolve(stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)));
+          });
+          proc.stdin.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 5,
+              method: "tools/call",
+              params: { name: "create_project", arguments: { name: "MCP Direct Svc", workspacePath: wsDirectSvc } }
+            }) + "\n"
+          );
+        });
+        const directSvcRes = JSON.parse(rDirectSvc[0].result.content[0].text);
+        assert.equal(rDirectSvc[0].result.isError, false);
+        assert.equal(directSvcRes.coordinatorSpawned, true);
+        assert.equal(directSvcRes.coordinatorStatus, "spawned");
+        assert.equal(directSvcRes.coordinatorConversationId, "conv-mcp-ls-svc-1");
+        assert.equal(lsReqs.length, 1);
+        assert.equal(lsReqs[0].url, "/product.v1.ConversationService/CreateConversation");
+        assert.equal(lsReqs[0].headers["x-antigravity-csrf-token"], "mcp-csrf-tok");
+        assert.equal(lsReqs[0].body.projectId, "host-proj-ls-mcp");
+      } finally {
+        mockLs.closeAllConnections?.();
+        await new Promise((resolve) => mockLs.close(resolve));
+      }
     } finally {
       await subEnv.cleanup();
     }

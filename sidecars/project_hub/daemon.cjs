@@ -781,7 +781,19 @@ function collectDiagnostics(workspacePath) {
     pluginAccounts: {
       ok: hasPluginAccounts,
       summary: pluginAccountsSummary
-    }
+    },
+    conversationService: (() => {
+      const st = coordinatorLauncher.getConversationServiceStatus();
+      return {
+        ok: st.available || st.hasAgentApiExe,
+        ...st,
+        summary: st.available
+          ? "ConversationService/CreateConversation available (LS HTTP API)"
+          : st.hasAgentApiExe
+            ? "Fallback to agentapi new-conversation (LS HTTP env absent)"
+            : "No LS HTTP env or ANTIGRAVITY_AGENTAPI_EXE detected"
+      };
+    })()
   };
 
   return { plugins, connectors, secretRefs };
@@ -1452,37 +1464,65 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/_sidecar/new-conversation") {
       const body = await readRequestBody(req, 48 * 1024 * 1024);
+      const allowEmptyPrompt = body.allowEmptyPrompt === true;
       const message = String(body.message || "").trim();
-      if (!message) return sendJson(res, 400, { error: "Missing message" });
-      const args = ["new-conversation"];
-      if (body.title) args.push("--title", String(body.title));
-      args.push(message);
+      if (!message && !allowEmptyPrompt) return sendJson(res, 400, { error: "Missing message" });
       const hasExplicitWs =
         body.workspacePath !== undefined &&
         body.workspacePath !== null &&
         String(body.workspacePath).trim() !== "";
       let activeWs = null;
+      const rawPid = body.projectId !== undefined && body.projectId !== null ? String(body.projectId).trim() : "";
+      let matchedRegistryProject = false;
       if (hasExplicitWs) {
         activeWs = db.resolveActiveWorkspace(body.workspacePath);
-      } else {
-        const rawPid = body.projectId !== undefined && body.projectId !== null ? String(body.projectId).trim() : "";
         if (rawPid) {
           const reg = db.loadRegistry();
-          const matched = reg.projects.find((p) => p.projectId === rawPid && db.hasProjectInitialized(p.workspacePath));
-          activeWs = matched ? path.resolve(matched.workspacePath) : db.resolveActiveWorkspace();
-        } else {
-          activeWs = db.resolveActiveWorkspace();
+          matchedRegistryProject = Boolean(reg.projects.find((p) => p.projectId === rawPid));
         }
+      } else if (rawPid) {
+        const reg = db.loadRegistry();
+        const matched = reg.projects.find((p) => p.projectId === rawPid && db.hasProjectInitialized(p.workspacePath));
+        matchedRegistryProject = Boolean(matched);
+        activeWs = matched ? path.resolve(matched.workspacePath) : db.resolveActiveWorkspace();
+      } else {
+        activeWs = db.resolveActiveWorkspace();
       }
-      const out = await runAgentApi(args, {
-        projectId: body.projectId || null,
-        ...(activeWs ? { cwd: activeWs } : {})
-      });
+      const explicitHostPid =
+        typeof body.hostProjectId === "string" && body.hostProjectId.trim()
+          ? body.hostProjectId.trim()
+          : !matchedRegistryProject && rawPid
+            ? rawPid
+            : null;
+      const out = await coordinatorLauncher.createConversation(
+        {
+          title: body.title ? String(body.title) : null,
+          projectId: explicitHostPid,
+          environmentId: body.environmentId ? String(body.environmentId) : null,
+          model: body.model ? String(body.model) : null,
+          tags: Array.isArray(body.tags) ? body.tags : null,
+          prompt: message || null,
+          allowEmptyPrompt
+        },
+        {
+          ...(activeWs ? { cwd: activeWs } : {})
+        }
+      );
       if (out && out.ok && !out.conversationId) {
         const extractedId = extractNewConversationId(out);
         if (extractedId) out.conversationId = extractedId;
       }
-      return sendJson(res, out && out.error ? 502 : 200, out);
+      return sendJson(res, out && (!out.ok || out.error) ? 502 : 200, out);
+    }
+
+    if (req.method === "POST" && pathname === "/_sidecar/delete-conversation") {
+      const body = await readRequestBody(req);
+      const convId = String(body.conversationId || "").trim();
+      if (!convId || !db.VALID_CONV_ID_RE.test(convId)) {
+        return sendJson(res, 400, { error: "Invalid or missing conversationId" });
+      }
+      const out = await coordinatorLauncher.deleteConversationViaService(convId);
+      return sendJson(res, out && (!out.ok || out.error) ? 502 : 200, out);
     }
 
     // SSE real-time stream

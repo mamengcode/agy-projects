@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
@@ -1554,6 +1555,191 @@ if (mode === "sleep") {
     });
     assert.equal(syntaxCheck.status, 0, `ui.js ES module check failed: ${syntaxCheck.stderr || syntaxCheck.stdout}`);
 
+    // 6. Coordinator rules & skill docs instruct native ask_question usage
+    const agentsRules = fs.readFileSync(path.join(env.REPO_ROOT, "rules", "AGENTS.md"), "utf8");
+    const coordSkill = fs.readFileSync(path.join(env.REPO_ROOT, "skills", "project-coordinator", "SKILL.md"), "utf8");
+    assert.ok(agentsRules.includes("ask_question"), "rules/AGENTS.md must instruct native ask_question usage");
+    assert.ok(coordSkill.includes("ask_question"), "skills/project-coordinator/SKILL.md must instruct native ask_question usage");
   });
 
+  await t.test("ConversationService/CreateConversation preferred path, fallback to agentapi, timeout guard, and /_sidecar delete", async () => {
+    const envSvc = createTestEnv("agy-t06-convsvc-");
+    const agentLogFile = path.join(envSvc.tmpRoot, "svc-fallback-agentapi.jsonl");
+    const agentFallbackBin = envSvc.createFakeAgentApi(`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(agentLogFile)}, JSON.stringify({ args: process.argv.slice(2), envPid: process.env.ANTIGRAVITY_PROJECT_ID || null }) + "\\n", "utf8");
+console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1" }));
+`);
+    const readAgentFallbackLogs = () =>
+      fs.existsSync(agentLogFile)
+        ? fs.readFileSync(agentLogFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+        : [];
+
+    let svcMode = "ok";
+    let svcCounter = 0;
+    const svcRequests = [];
+    const mockLsServer = http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => {
+        raw += chunk;
+      });
+      req.on("end", () => {
+        let body = null;
+        try { body = raw ? JSON.parse(raw) : null; } catch {}
+        svcRequests.push({
+          method: req.method,
+          url: req.url,
+          headers: req.headers,
+          body
+        });
+        if (req.url === "/product.v1.ConversationService/CreateConversation") {
+          if (svcMode === "error") {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ code: "internal", message: "mock LS failure" }));
+            return;
+          }
+          if (svcMode === "timeout") {
+            const tmr = setTimeout(() => {
+              if (!res.writableEnded) {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ conversation: { id: "conv-svc-late" } }));
+              }
+            }, 600);
+            tmr.unref?.();
+            return;
+          }
+          svcCounter += 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ conversation: { id: `conv-ls-svc-${svcCounter}` } }));
+          return;
+        }
+        if (req.url === "/product.v1.ConversationService/DeleteConversation") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({}));
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not found" }));
+      });
+    });
+
+    await new Promise((resolve) => mockLsServer.listen(0, "127.0.0.1", resolve));
+    const lsPort = mockLsServer.address().port;
+    const dSvc = await envSvc.startDaemon({
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsPort}`,
+      ANTIGRAVITY_CSRF_TOKEN: "csrf-secret-test-tok",
+      ANTIGRAVITY_AGENTAPI_EXE: agentFallbackBin,
+      AGY_AGENTAPI_TIMEOUT_MS: "250",
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-convsvc"
+    });
+
+    try {
+      const auth = { "X-Sidecar-Token": dSvc.token };
+
+      // 1. Diagnostics reports ConversationService available without leaking CSRF token
+      const diag = await dSvc.request("GET", "/api/diagnostics", auth);
+      assert.equal(diag.status, 200);
+      assert.equal(diag.json.connectors.conversationService.available, true);
+      assert.equal(diag.json.connectors.conversationService.preferredMethod, "ConversationService/CreateConversation");
+      assert.equal(diag.body.includes("csrf-secret-test-tok"), false, "Diagnostics must never leak CSRF token");
+
+      // 2. Primary CreateConversation path binds conversation.id, sets required Connect headers, skips agentapi
+      const wsSvc1 = envSvc.makeWorkspace("ws-convsvc-1");
+      const r1 = await dSvc.request("POST", "/api/projects/create", auth, {
+        name: "LS Service Proj",
+        workspacePath: wsSvc1,
+        goal: "Interactive ask_question cards",
+        hostProjectId: "host-ls-project-abc"
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(r1.json.coordinatorSpawned, true);
+      assert.equal(r1.json.coordinatorStatus, "spawned");
+      assert.equal(r1.json.coordinatorConversationId, "conv-ls-svc-1");
+      assert.equal(readAgentFallbackLogs().length, 0, "Primary CreateConversation must not invoke agentapi");
+      assert.equal(svcRequests.length, 1);
+      assert.equal(svcRequests[0].url, "/product.v1.ConversationService/CreateConversation");
+      assert.equal(svcRequests[0].headers["connect-protocol-version"], "1");
+      assert.equal(svcRequests[0].headers["x-antigravity-csrf-token"], "csrf-secret-test-tok");
+      assert.equal(svcRequests[0].body.title, "LS Service Proj Coordinator");
+      assert.equal(svcRequests[0].body.projectId, "host-ls-project-abc");
+      assert.equal(svcRequests[0].body.model, undefined, "inherit coordinatorModel must omit model");
+      assert.ok(Array.isArray(svcRequests[0].body.prompt) && svcRequests[0].body.prompt.length === 1);
+      assert.ok(svcRequests[0].body.prompt[0].text.includes("ask_question"));
+
+      // 3. Configured non-inherit coordinatorModel is passed to CreateConversation
+      const wsSvcModel = envSvc.makeWorkspace("ws-convsvc-model");
+      await dSvc.request("POST", "/api/projects/create", auth, {
+        name: "LS Model Proj",
+        workspacePath: wsSvcModel,
+        autoStartCoordinator: false
+      });
+      await dSvc.request("POST", "/api/settings/update", auth, {
+        workspacePath: wsSvcModel,
+        models: { coordinatorModel: "pro" }
+      });
+      const rModel = await dSvc.request("POST", "/api/coordinator/ensure", auth, {
+        workspacePath: wsSvcModel,
+        hostProjectId: "host-ls-project-model"
+      });
+      assert.equal(rModel.status, 200);
+      assert.equal(rModel.json.spawned, true);
+      assert.equal(rModel.json.coordinatorConversationId, "conv-ls-svc-2");
+      assert.equal(rModel.json.spawnMethod, "ConversationService/CreateConversation");
+      assert.equal(svcRequests[svcRequests.length - 1].body.model, "pro");
+      assert.equal(svcRequests[svcRequests.length - 1].body.projectId, "host-ls-project-model");
+
+      // 4. /_sidecar/new-conversation (allowEmptyPrompt + internal projectId filtering) & /_sidecar/delete-conversation
+      const rEmpty = await dSvc.request("POST", "/_sidecar/new-conversation", auth, {
+        title: "Smoke Check Empty",
+        projectId: r1.json.config.projectId,
+        allowEmptyPrompt: true
+      });
+      assert.equal(rEmpty.status, 200);
+      assert.equal(rEmpty.json.conversationId, "conv-ls-svc-3");
+      const emptyReq = svcRequests[svcRequests.length - 1];
+      assert.equal(emptyReq.body.prompt, undefined, "allowEmptyPrompt with no message must omit prompt");
+      assert.equal(emptyReq.body.projectId, undefined, "Internal agy-projects projectId must not leak to LS CreateConversation");
+
+      const rDel = await dSvc.request("POST", "/_sidecar/delete-conversation", auth, {
+        conversationId: "conv-ls-svc-3"
+      });
+      assert.equal(rDel.status, 200);
+      assert.equal(rDel.json.ok, true);
+      assert.equal(svcRequests[svcRequests.length - 1].url, "/product.v1.ConversationService/DeleteConversation");
+      assert.deepEqual(svcRequests[svcRequests.length - 1].body, { conversationId: "conv-ls-svc-3" });
+
+      // 5. HTTP 500 from ConversationService falls back cleanly to agentapi new-conversation
+      svcMode = "error";
+      const wsFallback = envSvc.makeWorkspace("ws-convsvc-fallback");
+      const rFb = await dSvc.request("POST", "/api/projects/create", auth, {
+        name: "Fallback Proj",
+        workspacePath: wsFallback,
+        hostProjectId: "host-ls-fallback"
+      });
+      assert.equal(rFb.status, 200);
+      assert.equal(rFb.json.coordinatorSpawned, true);
+      assert.equal(rFb.json.coordinatorConversationId, "conv-agentapi-fallback-1");
+      const fbLogs = readAgentFallbackLogs();
+      assert.equal(fbLogs.length, 1);
+      assert.equal(fbLogs[0].envPid, "host-ls-fallback");
+
+      // 6. Timeout from ConversationService does NOT spawn a duplicate via agentapi
+      svcMode = "timeout";
+      const wsSvcTout = envSvc.makeWorkspace("ws-convsvc-timeout");
+      const rTout = await dSvc.request("POST", "/api/projects/create", auth, {
+        name: "Timeout Svc Proj",
+        workspacePath: wsSvcTout
+      });
+      assert.equal(rTout.status, 200);
+      assert.equal(rTout.json.coordinatorSpawned, false);
+      assert.equal(rTout.json.timedOut, true);
+      assert.equal(rTout.json.coordinatorStatus, "timed_out");
+      assert.equal(readAgentFallbackLogs().length, 1, "Timeout on CreateConversation must not spawn duplicate via agentapi");
+    } finally {
+      await dSvc.stop();
+      mockLsServer.closeAllConnections?.();
+      await new Promise((resolve) => mockLsServer.close(resolve));
+      await envSvc.cleanup();
+    }
+  });
 });
