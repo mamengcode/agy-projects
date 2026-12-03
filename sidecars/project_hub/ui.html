@@ -621,6 +621,10 @@
         <label for="np-goal">North Star Goal</label>
         <input type="text" id="np-goal" name="goal" placeholder="1-sentence project objective">
       </div>
+      <div id="np-bind-current-wrap" class="checkbox-row" hidden>
+        <input type="checkbox" id="np-bind-current" name="bindCurrentAsCoordinator">
+        <label for="np-bind-current">Bind current chat instead of starting a new Coordinator</label>
+      </div>
       <div class="row-between mt-sm">
         <button type="button" data-close-dlg="dlg-new-project">Cancel</button>
         <button type="submit" id="btn-submit-new-project" class="primary">Create Project</button>

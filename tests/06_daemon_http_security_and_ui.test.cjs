@@ -22,9 +22,29 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     fs.copyFileSync(hostPreload, path.join(sdkDir, "preload.js"));
   }
 
-  const fakeAgentApi = env.createFakeAgentApi(
-    "#!/usr/bin/env node\nconsole.log(JSON.stringify({ ok: true, conversationId: 'conv-stub', cwd: process.cwd(), envPid: process.env.ANTIGRAVITY_PROJECT_ID || null }));\n"
-  );
+  const agentCounterPath = path.join(env.tmpRoot, "t06-agent-counter.txt");
+  const agentLogPath = path.join(env.tmpRoot, "t06-agent-log.jsonl");
+  const fakeAgentApi = env.createFakeAgentApi(`#!/usr/bin/env node
+const fs = require("node:fs");
+const counterPath = ${JSON.stringify(agentCounterPath)};
+const logPath = ${JSON.stringify(agentLogPath)};
+let n = 0;
+try { n = Number(fs.readFileSync(counterPath, "utf8")) || 0; } catch {}
+n += 1;
+fs.writeFileSync(counterPath, String(n), "utf8");
+const convId = "conv-stub-" + n;
+fs.appendFileSync(
+  logPath,
+  JSON.stringify({
+    args: process.argv.slice(2),
+    cwd: process.cwd(),
+    envPid: process.env.ANTIGRAVITY_PROJECT_ID || null,
+    convId
+  }) + "\\n",
+  "utf8"
+);
+console.log(JSON.stringify({ ok: true, conversationId: convId, cwd: process.cwd(), envPid: process.env.ANTIGRAVITY_PROJECT_ID || null }));
+`);
 
   const daemon = await env.startDaemon({
     ANTIGRAVITY_AGENTAPI_EXE: fakeAgentApi,
@@ -252,10 +272,16 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
 
     const cA = await daemon.request("POST", "/api/projects/create", auth, { name: "HTTP A", workspacePath: wsA, goal: "gA" });
     assert.equal(cA.status, 200);
+    assert.equal(cA.json.coordinatorSpawned, true);
+    assert.ok(cA.json.config.coordinatorConversationId);
     const pidA = cA.json.config.projectId;
 
     const cB = await daemon.request("POST", "/api/projects/create", auth, { name: "HTTP B", workspacePath: wsB, goal: "gB" });
     assert.equal(cB.status, 200);
+    assert.equal(cB.json.coordinatorSpawned, true);
+    assert.ok(cB.json.config.coordinatorConversationId);
+    assert.notEqual(cB.json.config.coordinatorConversationId, cA.json.config.coordinatorConversationId);
+    assert.equal(db.loadProjectConfig(wsA).coordinatorConversationId, cA.json.config.coordinatorConversationId);
     const pidB = cB.json.config.projectId;
 
     await daemon.request("POST", "/api/projects/select", auth, { projectId: pidA });
@@ -981,6 +1007,7 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     });
     assert.equal(syntaxCheck.status, 0, `ui.js ES module check failed: ${syntaxCheck.stderr || syntaxCheck.stdout}`);
   });
+
   await t.test("Cross-site iframe SameSite=Lax gateway 401 asset recovery, native no-op, error UX, and safe reload", async () => {
     const htmlRes = await daemon.request("GET", "/ui.html?token=gap09-suite-secret-token");
     assert.equal(htmlRes.status, 200);
@@ -1244,6 +1271,289 @@ test("Sidecar Daemon HTTP/SSE APIs, CORS/CSP/Token Security (GAP-09, GAP-04), an
     assert.ok(uiJs.includes('reloadPageSafely("auth")'));
     assert.ok(uiJs.includes('reloadPageSafely("hot-reload")'));
     assert.ok(uiJs.includes('fetchWithTimeout("/ui.html", { headers: buildAuthHeaders(false), cache: "no-store" }'));
+  });
+
+  await t.test("Coordinator Auto-Spawn: POST /api/projects/create (--title, --model, host ANTIGRAVITY_PROJECT_ID, 400 invalid ID, concurrency, GAP-18, Refinement #2)", async () => {
+    const auth = { "X-Sidecar-Token": daemon.token };
+    const readLogs = () =>
+      fs.existsSync(agentLogPath)
+        ? fs
+            .readFileSync(agentLogPath, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l))
+        : [];
+
+    // 1. Invalid coordinatorConversationId on uninitialized workspace -> 400 without creating coordinator_spawn.lock
+    const wsInvalid = env.makeWorkspace("http-invalid-coord");
+    const badCreate = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Invalid Coord",
+      workspacePath: wsInvalid,
+      coordinatorConversationId: "bad id with spaces!"
+    });
+    assert.equal(badCreate.status, 400);
+    assert.equal(fs.existsSync(path.join(wsInvalid, ".agy-project", "state", "coordinator_spawn.lock")), false);
+    assert.equal(fs.existsSync(path.join(wsInvalid, ".agy-project", "config.json")), false);
+
+    // 2. --title, omitted --model when inherit, hostProjectId forwarding (not cfg.projectId), and Turn-1 self-bootstrap prompt
+    const beforeCount1 = readLogs().length;
+    const wsSpawn1 = env.makeWorkspace("http-auto-spawn-1");
+    const res1 = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Spawn Alpha",
+      workspacePath: wsSpawn1,
+      goal: "Ship feature",
+      hostProjectId: "host-ls-proj-123"
+    });
+    assert.equal(res1.status, 200);
+    assert.equal(res1.json.coordinatorSpawned, true);
+    assert.equal(res1.json.coordinatorStatus, "spawned");
+    assert.ok(res1.json.coordinatorConversationId);
+    const logsAfter1 = readLogs();
+    assert.equal(logsAfter1.length, beforeCount1 + 1);
+    const last1 = logsAfter1[logsAfter1.length - 1];
+    assert.equal(last1.envPid, "host-ls-proj-123");
+    assert.notEqual(last1.envPid, res1.json.config.projectId);
+    assert.ok(last1.args.includes("--title"));
+    assert.equal(last1.args[last1.args.indexOf("--title") + 1], "Spawn Alpha Coordinator");
+    assert.equal(last1.args.some((a) => a.startsWith("--model=")), false, "inherit coordinatorModel must omit --model");
+    const prompt1 = last1.args[last1.args.length - 1];
+    assert.ok(prompt1.includes("get_project_overview"));
+
+    // 3. Re-creating on already-bound workspace returns already_bound with 0 new spawns
+    const resRe = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Spawn Alpha",
+      workspacePath: wsSpawn1
+    });
+    assert.equal(resRe.status, 200);
+    assert.equal(resRe.json.coordinatorAlreadyBound, true);
+    assert.equal(resRe.json.coordinatorSpawned, false);
+    assert.equal(resRe.json.coordinatorStatus, "already_bound");
+    assert.equal(resRe.json.coordinatorConversationId, res1.json.coordinatorConversationId);
+    assert.equal(readLogs().length, logsAfter1.length);
+
+    // 4. --model=<coordinatorModel> forwarded when configured
+    const wsModel = env.makeWorkspace("http-auto-model");
+    const createdModel = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Model Proj",
+      workspacePath: wsModel,
+      autoStartCoordinator: false
+    });
+    assert.equal(createdModel.status, 200);
+    assert.equal(createdModel.json.coordinatorStatus, "skipped");
+    assert.equal(createdModel.json.coordinatorConversationId, null);
+    db.updateProjectSettings(wsModel, { models: { coordinatorModel: "pro" } });
+
+    const beforeModelLogs = readLogs().length;
+    const ensuredModel = await daemon.request("POST", "/api/coordinator/ensure", auth, {
+      workspacePath: wsModel,
+      hostProjectId: "host-ls-proj-model"
+    });
+    assert.equal(ensuredModel.status, 200);
+    assert.equal(ensuredModel.json.spawned, true);
+    const logsModel = readLogs();
+    assert.equal(logsModel.length, beforeModelLogs + 1);
+    assert.ok(logsModel[logsModel.length - 1].args.includes("--model=pro"));
+    assert.equal(logsModel[logsModel.length - 1].envPid, "host-ls-proj-model");
+
+    // 5. Lock idempotency & concurrency (two concurrent ensure + autoSpawn:false -> callCount === 1)
+    const wsConc = env.makeWorkspace("http-conc-lock");
+    await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Conc Lock",
+      workspacePath: wsConc,
+      autoStartCoordinator: false
+    });
+    const beforeConc = readLogs().length;
+    const [e1, e2, eFalse] = await Promise.all([
+      daemon.request("POST", "/api/coordinator/ensure", auth, { workspacePath: wsConc }),
+      daemon.request("POST", "/api/coordinator/ensure", auth, { workspacePath: wsConc }),
+      daemon.request("POST", "/api/coordinator/ensure", auth, { workspacePath: wsConc, autoSpawn: false })
+    ]);
+    assert.equal(e1.status, 200);
+    assert.equal(e2.status, 200);
+    assert.equal(e1.json.coordinatorConversationId, e2.json.coordinatorConversationId);
+    if (eFalse.status === 200) {
+      assert.equal(eFalse.json.coordinatorConversationId, e1.json.coordinatorConversationId);
+    }
+    assert.equal(readLogs().length - beforeConc, 1, "Concurrent /api/coordinator/ensure calls must invoke agentapi exactly once");
+
+    // 6. GAP-18 non-stealing when hostConversationId is supplied without bindCurrentAsCoordinator
+    const wsExisting = env.makeWorkspace("http-gap18-existing");
+    await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Existing Owner",
+      workspacePath: wsExisting,
+      coordinatorConversationId: "chat-existing-host"
+    });
+    const wsNewA = env.makeWorkspace("http-gap18-a");
+    const wsNewB = env.makeWorkspace("http-gap18-b");
+    const gA = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "GAP18 A",
+      workspacePath: wsNewA,
+      hostConversationId: "chat-existing-host"
+    });
+    const gB = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "GAP18 B",
+      workspacePath: wsNewB,
+      hostConversationId: "chat-existing-host"
+    });
+    assert.equal(gA.json.coordinatorSpawned, true);
+    assert.equal(gB.json.coordinatorSpawned, true);
+    assert.notEqual(gA.json.coordinatorConversationId, "chat-existing-host");
+    assert.notEqual(gB.json.coordinatorConversationId, "chat-existing-host");
+    assert.notEqual(gA.json.coordinatorConversationId, gB.json.coordinatorConversationId);
+    assert.equal(db.loadProjectConfig(wsExisting).coordinatorConversationId, "chat-existing-host");
+
+    // 7. Refinement #2: partial-init config.json-only reports already_bound, and explicit override reports bound_explicit
+    const wsPartial = env.makeWorkspace("http-partial-init");
+    fs.mkdirSync(path.join(wsPartial, ".agy-project"), { recursive: true });
+    fs.writeFileSync(
+      path.join(wsPartial, ".agy-project", "config.json"),
+      JSON.stringify({ projectId: "p-partial-http", name: "Partial HTTP", coordinatorConversationId: "conv-partial-http", status: "active" }),
+      "utf8"
+    );
+    const pRes1 = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Partial HTTP",
+      workspacePath: wsPartial
+    });
+    assert.equal(pRes1.status, 200);
+    assert.equal(pRes1.json.coordinatorAlreadyBound, true);
+    assert.equal(pRes1.json.coordinatorStatus, "already_bound");
+    assert.equal(pRes1.json.coordinatorConversationId, "conv-partial-http");
+
+    const pRes2 = await daemon.request("POST", "/api/projects/create", auth, {
+      name: "Partial HTTP",
+      workspacePath: wsPartial,
+      coordinatorConversationId: "conv-override-http"
+    });
+    assert.equal(pRes2.status, 200);
+    assert.equal(pRes2.json.coordinatorStatus, "bound_explicit");
+    assert.equal(pRes2.json.coordinatorConversationId, "conv-override-http");
+  });
+
+  await t.test("Coordinator Auto-Spawn: non-fatal HTTP 200 degradation on ENOENT & ETIMEDOUT + /api/coordinator/ensure retry", async () => {
+    // 1. ENOENT degradation
+    const envEnoent = createTestEnv("agy-t06-enoent-");
+    const dEnoent = await envEnoent.startDaemon({
+      ANTIGRAVITY_AGENTAPI_EXE: "/nonexistent/agentapi-missing-bin",
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-enoent"
+    });
+    try {
+      const ws = envEnoent.makeWorkspace("ws-enoent");
+      const r = await dEnoent.request("POST", "/api/projects/create", { "X-Sidecar-Token": dEnoent.token }, {
+        name: "ENOENT Proj",
+        workspacePath: ws
+      });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.coordinatorSpawned, false);
+      assert.equal(r.json.spawnFailed, true);
+      assert.equal(r.json.coordinatorStatus, "spawn_failed");
+      assert.equal(r.json.config.coordinatorConversationId, null);
+    } finally {
+      await dEnoent.stop();
+      await envEnoent.cleanup();
+    }
+
+    // 2. ETIMEDOUT degradation + retry with working agentapi
+    const envTout = createTestEnv("agy-t06-tout-");
+    const modePath = path.join(envTout.tmpRoot, "mode.txt");
+    fs.writeFileSync(modePath, "sleep", "utf8");
+    const toggleFake = envTout.createFakeAgentApi(`#!/usr/bin/env node
+const fs = require("node:fs");
+const mode = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();
+if (mode === "sleep") {
+  setTimeout(() => console.log(JSON.stringify({ ok: true, conversationId: "conv-too-late" })), 1500);
+} else {
+  console.log(JSON.stringify({ ok: true, conversationId: "conv-retry-ok" }));
+}
+`);
+    const dTout = await envTout.startDaemon({
+      ANTIGRAVITY_AGENTAPI_EXE: toggleFake,
+      AGY_AGENTAPI_TIMEOUT_MS: "200",
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-tout"
+    });
+    try {
+      const ws = envTout.makeWorkspace("ws-tout");
+      const auth = { "X-Sidecar-Token": dTout.token };
+      const r = await dTout.request("POST", "/api/projects/create", auth, {
+        name: "Timeout Proj",
+        workspacePath: ws
+      });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.coordinatorSpawned, false);
+      assert.equal(r.json.timedOut, true);
+      assert.equal(r.json.coordinatorStatus, "timed_out");
+      assert.equal(r.json.config.coordinatorConversationId, null);
+
+      // Switch stub to healthy mode and retry via POST /api/coordinator/ensure
+      fs.writeFileSync(modePath, "ok", "utf8");
+      const retry = await dTout.request("POST", "/api/coordinator/ensure", auth, {
+        workspacePath: ws,
+        autoSpawn: true
+      });
+      assert.equal(retry.status, 200);
+      assert.equal(retry.json.ok, true);
+      assert.equal(retry.json.spawned, true);
+      assert.equal(retry.json.coordinatorConversationId, "conv-retry-ok");
+    } finally {
+      await dTout.stop();
+      await envTout.cleanup();
+    }
+  });
+
+  await t.test("Coordinator Auto-Spawn: Static UI/CSP, timeout budget, opt-in checkboxes, and retry UX checks", () => {
+    const uiDir = path.join(env.REPO_ROOT, "sidecars", "project_hub");
+    const uiHtml = fs.readFileSync(path.join(uiDir, "ui.html"), "utf8");
+    const uiJs = fs.readFileSync(path.join(uiDir, "ui.js"), "utf8");
+
+    // 1. ui.html opt-in checkbox & CSP invariants
+    assert.ok(uiHtml.includes('id="np-bind-current-wrap" class="checkbox-row" hidden'));
+    assert.ok(uiHtml.includes('id="np-bind-current" name="bindCurrentAsCoordinator"'));
+    assert.equal(/\bstyle\s*=/i.test(uiHtml), false);
+    assert.equal(/<style\b/i.test(uiHtml), false);
+    assert.equal(/\bon[a-z]+\s*=/i.test(uiHtml), false);
+
+    // 2. ui.js no unconditional HOST_CONVERSATION_ID binding
+    assert.equal(
+      uiJs.includes("coordinatorConversationId: HOST_CONVERSATION_ID || null"),
+      false,
+      "ui.js must not unconditionally send coordinatorConversationId: HOST_CONVERSATION_ID || null"
+    );
+
+    // 3. Required UI auto-spawn tokens & Refinement #3 meta.project_id fallback
+    for (const token of [
+      "autoStartCoordinator",
+      "bindCurrentAsCoordinator",
+      "lastCoordinatorAttempt",
+      "btn-banner-start-coordinator",
+      "inline-np-bind-current",
+      "meta?.project_id"
+    ]) {
+      assert.ok(uiJs.includes(token), `ui.js missing ${token}`);
+    }
+
+    // 4. defaultApiTimeoutMs >= 35000 for both /api/projects/create and /api/coordinator/ensure (Refinement #1)
+    const fnStart = uiJs.indexOf("function defaultApiTimeoutMs(");
+    const fnEnd = uiJs.indexOf("let refreshTokenPromise");
+    assert.ok(fnStart > 0 && fnEnd > fnStart);
+    const timeoutSandbox = {};
+    vm.runInNewContext(`${uiJs.slice(fnStart, fnEnd)}\nthis.defaultApiTimeoutMs = defaultApiTimeoutMs;`, timeoutSandbox);
+    assert.ok(timeoutSandbox.defaultApiTimeoutMs("/api/projects/create") >= 35000);
+    assert.ok(timeoutSandbox.defaultApiTimeoutMs("/api/coordinator/ensure") >= 35000);
+
+    // 5. Ordering & syntax invariants preserved
+    const enterIdx = uiJs.indexOf('document.addEventListener("keydown"');
+    const openNewIdx = uiJs.indexOf("function openNewProjectDialog(");
+    assert.ok(enterIdx > 0 && openNewIdx > enterIdx);
+    const snipIdx = uiJs.indexOf("function renderSafeSnippet(");
+    const elapsedIdx = uiJs.indexOf("function formatElapsedSeconds(");
+    assert.ok(snipIdx > 0 && elapsedIdx > snipIdx);
+
+    const syntaxCheck = spawnSync(process.execPath, ["--input-type=module", "--check"], {
+      input: uiJs,
+      encoding: "utf8"
+    });
+    assert.equal(syntaxCheck.status, 0, `ui.js ES module check failed: ${syntaxCheck.stderr || syntaxCheck.stdout}`);
+
   });
 
 });

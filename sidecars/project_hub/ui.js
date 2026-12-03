@@ -14,6 +14,43 @@ let lastSeenVersion = "";
 let loadedUiAssetMtimeMs = 0;
 let pollInFlight = false;
 let initialLoadSettled = false;
+let resolvedHostProjectId = "";
+let hostProjectIdPromise = null;
+let lastCoordinatorAttempt = null;
+
+async function resolveHostProjectIdInUi() {
+  if (resolvedHostProjectId) return resolvedHostProjectId;
+  if (!HOST_CONVERSATION_ID || !window.sidecar?.agent || typeof window.sidecar.agent.getConversationMetadata !== "function") {
+    return "";
+  }
+  if (hostProjectIdPromise) return hostProjectIdPromise;
+  hostProjectIdPromise = (async () => {
+    let timer = null;
+    try {
+      const metaRes = await Promise.race([
+        window.sidecar.agent.getConversationMetadata(HOST_CONVERSATION_ID),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), 1500);
+        })
+      ]);
+      const meta =
+        metaRes?.response?.conversationMetadata?.metadata ||
+        metaRes?.response?.conversation_metadata?.metadata ||
+        metaRes?.conversationMetadata?.metadata ||
+        null;
+      const rawPid = meta?.projectId || meta?.project_id || "";
+      const pid = typeof rawPid === "string" ? rawPid.trim() : "";
+      if (pid) resolvedHostProjectId = pid;
+      return resolvedHostProjectId;
+    } catch {
+      return "";
+    } finally {
+      if (timer) clearTimeout(timer);
+      hostProjectIdPromise = null;
+    }
+  })();
+  return hostProjectIdPromise;
+}
 
 // ---------- Host IDE Theme Sync & Light/Dark/System Override ----------
 const THEME_MODE_STORAGE_KEY = "agy_ph_theme_mode";
@@ -338,9 +375,11 @@ function defaultApiTimeoutMs(pathname) {
   if (cleanPath === "/api/library/upload" || cleanPath === "/api/library/reindex") {
     return 120000;
   }
+  if (cleanPath === "/api/projects/create" || cleanPath === "/api/coordinator/ensure") {
+    return 35000;
+  }
   if (
     cleanPath.startsWith("/api/swarm/") ||
-    cleanPath === "/api/coordinator/ensure" ||
     cleanPath === "/api/projects/rollover" ||
     cleanPath === "/api/worktrees/action" ||
     cleanPath === "/api/prs/sync" ||
@@ -1240,26 +1279,74 @@ document.addEventListener("keydown", (e) => {
 
 function openNewProjectDialog() {
   applyWorkspaceDefaults(detectedWorkspacePath);
+  const bindWrap = document.getElementById("np-bind-current-wrap");
+  const bindChk = document.getElementById("np-bind-current");
+  if (bindWrap) bindWrap.hidden = !HOST_CONVERSATION_ID;
+  if (bindChk) bindChk.checked = false;
   openDialog("dlg-new-project");
 }
 
-async function createProjectFromInputs(nameId, wsId, goalId) {
+async function createProjectFromInputs(nameId, wsId, goalId, bindCurrentId, formEl) {
   const name = document.getElementById(nameId).value.trim();
   const workspacePath = document.getElementById(wsId).value.trim();
   const goal = document.getElementById(goalId).value.trim();
-  await api("/api/projects/create", {
-    name,
-    workspacePath,
-    goal,
-    coordinatorConversationId: HOST_CONVERSATION_ID || null
-  });
+  const bindCurrent = Boolean(bindCurrentId && document.getElementById(bindCurrentId)?.checked && HOST_CONVERSATION_ID);
+  const submitBtn = formEl?.querySelector('button[type="submit"], input[type="submit"]') || null;
+  const prevChildren = submitBtn ? Array.from(submitBtn.childNodes) : null;
+  if (submitBtn) {
+    setButtonContent(submitBtn, "…", bindCurrent ? "Creating Project…" : "Creating & starting Coordinator…");
+  }
+  let created = null;
+  try {
+    const hostPid = await resolveHostProjectIdInUi();
+    created = await api("/api/projects/create", {
+      name,
+      workspacePath,
+      goal,
+      coordinatorConversationId: bindCurrent ? HOST_CONVERSATION_ID : null,
+      bindCurrentAsCoordinator: bindCurrent,
+      autoStartCoordinator: !bindCurrent,
+      hostProjectId: hostPid || null,
+      hostConversationId: HOST_CONVERSATION_ID || null
+    });
+  } finally {
+    if (submitBtn && prevChildren) {
+      submitBtn.replaceChildren(...prevChildren);
+    }
+  }
+
+  lastCoordinatorAttempt = {
+    projectId: created?.config?.projectId || "",
+    status: created?.coordinatorStatus || "",
+    error: created?.coordinatorError || ""
+  };
+
   closeDialog("dlg-new-project");
-  showToast(`Initialized project "${name}"`);
+  if (created?.coordinatorConversationId) {
+    if (created.coordinatorSpawned) {
+      lastCoordinatorAttempt = null;
+      openConversationInHost(created.coordinatorConversationId, "Coordinator");
+      showToast(`Initialized "${name}" and started Coordinator chat`);
+    } else {
+      showToast(`Initialized project "${name}"`);
+    }
+  } else if (
+    created?.coordinatorStatus === "spawn_failed" ||
+    created?.coordinatorStatus === "timed_out" ||
+    created?.coordinatorStatus === "unavailable"
+  ) {
+    showToast(
+      `Project "${name}" created, but Coordinator did not auto-start (${created.coordinatorError || created.coordinatorStatus}). Click "Start Coordinator" to retry.`,
+      true
+    );
+  } else {
+    showToast(`Initialized project "${name}"`);
+  }
   await refreshState();
 }
 
-registerFormHandler("form-new-project", () => createProjectFromInputs("np-name", "np-ws", "np-goal"));
-registerFormHandler("form-inline-init", () => createProjectFromInputs("inline-np-name", "inline-np-ws", "inline-np-goal"));
+registerFormHandler("form-new-project", (form) => createProjectFromInputs("np-name", "np-ws", "np-goal", "np-bind-current", form));
+registerFormHandler("form-inline-init", (form) => createProjectFromInputs("inline-np-name", "inline-np-ws", "inline-np-goal", "inline-np-bind-current", form));
 
 // ---------- UI Rendering ----------
 function renderEmptyWelcomeCard() {
@@ -1269,6 +1356,8 @@ function renderEmptyWelcomeCard() {
   if (dashHost) dashHost.hidden = true;
 
   if (document.getElementById("form-inline-init")) {
+    const existingBindWrap = document.getElementById("inline-np-bind-current-wrap");
+    if (existingBindWrap) existingBindWrap.hidden = !HOST_CONVERSATION_ID;
     applyWorkspaceDefaults(detectedWorkspacePath);
     return;
   }
@@ -1333,6 +1422,21 @@ function renderEmptyWelcomeCard() {
     makeField("inline-np-ws", "workspacePath", "Absolute Workspace Path", true, "/Users/username/code/my-repo", true),
     makeField("inline-np-goal", "goal", "North Star Goal", false, "1-sentence project objective (optional)", false)
   );
+
+  const inlineBindWrap = document.createElement("div");
+  inlineBindWrap.id = "inline-np-bind-current-wrap";
+  inlineBindWrap.className = "checkbox-row";
+  inlineBindWrap.hidden = !HOST_CONVERSATION_ID;
+  const inlineBindChk = document.createElement("input");
+  inlineBindChk.type = "checkbox";
+  inlineBindChk.id = "inline-np-bind-current";
+  inlineBindChk.name = "bindCurrentAsCoordinator";
+  inlineBindChk.checked = false;
+  const inlineBindLbl = document.createElement("label");
+  inlineBindLbl.htmlFor = "inline-np-bind-current";
+  inlineBindLbl.textContent = "Bind current chat instead of starting a new Coordinator";
+  inlineBindWrap.append(inlineBindChk, inlineBindLbl);
+  form.appendChild(inlineBindWrap);
 
   const actions = document.createElement("div");
   actions.className = "cluster mt-sm";
@@ -1583,19 +1687,31 @@ async function openCoordinatorChat() {
   }
   try {
     showToast("Ensuring Swarm Coordinator session…");
+    const hostPid = await resolveHostProjectIdInUi();
     const res = await api("/api/coordinator/ensure", {
       projectId: cfg.projectId,
-      autoSpawn: true
+      autoSpawn: true,
+      hostProjectId: hostPid || null,
+      hostConversationId: HOST_CONVERSATION_ID || null
     });
     const newId = res?.coordinatorConversationId || "";
     if (newId) {
+      lastCoordinatorAttempt = null;
       openConversationInHost(newId, "Coordinator");
       await refreshState();
       return;
     }
     showToast("Coordinator ensured; open from host chat to interact.");
   } catch (err) {
-    showToast(err.message || "Could not launch Coordinator chat", true);
+    lastCoordinatorAttempt = {
+      projectId: cfg.projectId,
+      status: "spawn_failed",
+      error: err?.message || "Could not launch Coordinator chat"
+    };
+    showToast(lastCoordinatorAttempt.error, true);
+    if (state.config?.projectId === cfg.projectId) {
+      renderOverview(state.config, state.threads || []);
+    }
   }
 }
 
@@ -2521,6 +2637,9 @@ function renderAll() {
     const cfg = state.config;
     if (lastActiveProjectId !== cfg.projectId) {
       lastActiveProjectId = cfg.projectId;
+      if (lastCoordinatorAttempt && lastCoordinatorAttempt.projectId !== cfg.projectId) {
+        lastCoordinatorAttempt = null;
+      }
       draftGoalText = null;
       selectedSuggestedIds.clear();
       swarmBoardMemberFilter = "";
@@ -2549,10 +2668,19 @@ function renderAll() {
       btnStar.setAttribute("aria-label", isStarred ? "Unstar project" : "Star project");
       setButtonContent(btnStar, isStarred ? "★" : "☆", "");
     }
-    if (btnOpenCoord) btnOpenCoord.disabled = false;
+    if (btnOpenCoord) {
+      btnOpenCoord.disabled = false;
+      btnOpenCoord.textContent = cfg.coordinatorConversationId ? "Open Chat" : "Start Coordinator";
+      btnOpenCoord.title = cfg.coordinatorConversationId
+        ? "Open bound Coordinator chat"
+        : "Start and open a live Coordinator session";
+    }
     if (btnSwarmBoard) btnSwarmBoard.disabled = false;
     if (btnOverflowSwarm) btnOverflowSwarm.disabled = false;
-    if (btnOverflowChat) btnOverflowChat.disabled = false;
+    if (btnOverflowChat) {
+      btnOverflowChat.disabled = false;
+      btnOverflowChat.textContent = cfg.coordinatorConversationId ? "Open Chat" : "Start Coordinator";
+    }
     if (btnRollover) btnRollover.disabled = false;
     if (swarmPill) {
       const pillState = computeSwarmStatusPill(state);
@@ -2673,6 +2801,26 @@ function renderOverview(cfg, threads) {
       } catch (err) { showToast(err.message, true); }
     }));
     banner.append(msg, bUnarch);
+    bannersHost.appendChild(banner);
+  } else if (cfg.status === "active" && !cfg.coordinatorConversationId) {
+    const hasErr = Boolean(
+      lastCoordinatorAttempt &&
+      lastCoordinatorAttempt.projectId === cfg.projectId &&
+      lastCoordinatorAttempt.error
+    );
+    const banner = document.createElement("div");
+    banner.className = `callout-note${hasErr ? " err" : ""} row-between mb-md`;
+    const msg = document.createElement("span");
+    msg.textContent = hasErr
+      ? `No live Coordinator session is bound to this project yet. (${lastCoordinatorAttempt.error})`
+      : "No live Coordinator session is bound to this project yet.";
+    const bStart = document.createElement("button");
+    bStart.type = "button";
+    bStart.id = "btn-banner-start-coordinator";
+    bStart.className = "primary small";
+    bStart.textContent = "Start Coordinator";
+    bStart.addEventListener("click", () => withButtonBusy(bStart, openCoordinatorChat));
+    banner.append(msg, bStart);
     bannersHost.appendChild(banner);
   }
 
@@ -4526,6 +4674,7 @@ async function submitRolloverCoordinator({ summary, newConvId }) {
       newConversationId: nextConvId,
       summary: trimmedSummary
     });
+    lastCoordinatorAttempt = null;
     return nextConvId;
   }
   await api("/api/projects/rollover", {
@@ -4533,11 +4682,15 @@ async function submitRolloverCoordinator({ summary, newConvId }) {
   });
   if (state.config?.status === "active") {
     try {
+      const hostPid = await resolveHostProjectIdInUi();
       const ensureRes = await api("/api/coordinator/ensure", {
         projectId: state.config.projectId,
-        autoSpawn: true
+        autoSpawn: true,
+        hostProjectId: hostPid || null,
+        hostConversationId: HOST_CONVERSATION_ID || null
       });
       nextConvId = ensureRes?.coordinatorConversationId || "";
+      if (nextConvId) lastCoordinatorAttempt = null;
     } catch {}
     if (!nextConvId && window.sidecar?.agent && typeof window.sidecar.agent.startConversation === "function") {
       try {

@@ -9,6 +9,7 @@ const crypto = require("node:crypto");
 const readline = require("node:readline");
 const { execFile, spawn } = require("node:child_process");
 const db = require("../../server/db.cjs");
+const coordinatorLauncher = require("../../server/coordinator_launcher.cjs");
 
 const PORT = parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || "0", 10) || 0;
 const HOST = "127.0.0.1";
@@ -257,153 +258,23 @@ function loadPreloadJs() {
   );
 }
 
-const coordinatorStartLocks = new Map(); // absWs -> Promise
+const extractNewConversationId = coordinatorLauncher.extractNewConversationId;
 
-function extractNewConversationId(agentRes) {
-  if (!agentRes || typeof agentRes !== "object") return null;
-  return (
-    agentRes.conversationId ||
-    agentRes.response?.conversationId ||
-    agentRes.response?.newConversation?.conversationId ||
-    null
-  );
+function runAgentApi(args, opts = {}) {
+  return coordinatorLauncher.runAgentApi(args, opts);
 }
 
-function runAgentApi(args, projectId, opts = {}) {
-  return new Promise((resolve) => {
-    const env = { ...process.env };
-    if (projectId) env.ANTIGRAVITY_PROJECT_ID = String(projectId);
-    const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
-    const file = exe || "agentapi";
-    const execArgs = exe && path.basename(exe) !== "agentapi" ? ["agentapi", ...args] : args;
-    const timeoutMs = Number(opts.timeoutMs || process.env.AGY_AGENTAPI_TIMEOUT_MS || 15000);
-    const execOpts = {
-      encoding: "utf8",
-      env,
-      timeout: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 15000
-    };
-    if (opts.cwd) execOpts.cwd = path.resolve(opts.cwd);
-    execFile(file, execArgs, execOpts, (err, stdout, stderr) => {
-      if (err) {
-        const spawnFailed = err.code === "ENOENT" || err.code === "EACCES";
-        const timedOut = Boolean(err.killed || err.signal === "SIGTERM" || err.code === "ETIMEDOUT");
-        resolve({
-          ok: false,
-          spawnFailed,
-          timedOut,
-          code: err.code ?? null,
-          error: err.message,
-          stderr: stderr ? String(stderr) : undefined
-        });
-        return;
-      }
-      const out = String(stdout || "").trim();
-      try {
-        const parsed = out ? JSON.parse(out) : { success: true };
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          const hasErr = Boolean(parsed.error);
-          resolve({
-            ok: !hasErr,
-            spawnFailed: false,
-            timedOut: false,
-            ...parsed
-          });
-        } else {
-          resolve({ ok: true, spawnFailed: false, timedOut: false, data: parsed });
+function ensureCoordinatorBound(workspacePath, opts = {}) {
+  const safeOpts = opts && typeof opts === "object" ? opts : {};
+  const hasExplicitOnBound = Object.prototype.hasOwnProperty.call(safeOpts, "onBound");
+  return coordinatorLauncher.ensureCoordinatorBound(workspacePath, {
+    ...safeOpts,
+    onBound: hasExplicitOnBound
+      ? safeOpts.onBound
+      : (boundWs) => {
+          broadcastSnapshot(boundWs);
         }
-      } catch {
-        resolve({ ok: true, spawnFailed: false, timedOut: false, success: true, raw: out });
-      }
-    });
   });
-}
-
-async function ensureCoordinatorBound(workspacePath, { autoSpawn = true } = {}) {
-  const absWs = path.resolve(workspacePath);
-  if (coordinatorStartLocks.has(absWs)) {
-    return coordinatorStartLocks.get(absWs);
-  }
-  const p = (async () => {
-    const cfg = db.loadProjectConfig(absWs);
-    if (!cfg) throw new Error("Project config not found.");
-    if (cfg.status !== "active") {
-      const err = new Error(`Project '${cfg.name}' is ${cfg.status.toUpperCase()}. Resume it before launching Coordinator.`);
-      err.statusCode = 409;
-      throw err;
-    }
-    if (cfg.coordinatorConversationId) {
-      return {
-        ok: true,
-        alreadyBound: true,
-        spawned: false,
-        coordinatorConversationId: cfg.coordinatorConversationId,
-        projectId: cfg.projectId
-      };
-    }
-    if (!autoSpawn) {
-      return {
-        ok: false,
-        spawnFailed: false,
-        timedOut: false,
-        error: "No coordinator conversation bound to this project."
-      };
-    }
-
-    const introPrompt = [
-      `You are the Project Coordinator for "${cfg.name}" (${absWs}).`,
-      cfg.goal ? `Goal: ${cfg.goal}` : "",
-      `Before acting on any [PROJECT HUB DISPATCH id=... nonce=...] message, ALWAYS call claim_hub_dispatch(workspacePath=${JSON.stringify(absWs)}, dispatchId, nonce) first and perform only its returned structured Swarm action.`
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-
-    const agentRes = await runAgentApi(
-      ["new-conversation", "--title", `${cfg.name} Coordinator`, introPrompt],
-      cfg.projectId,
-      { cwd: absWs }
-    );
-    if (!agentRes.ok) {
-      return {
-        ok: false,
-        spawnFailed: Boolean(agentRes.spawnFailed),
-        timedOut: Boolean(agentRes.timedOut),
-        error: agentRes.error || "Failed to start Coordinator conversation."
-      };
-    }
-    const newCoordId = extractNewConversationId(agentRes);
-    if (!newCoordId || !db.VALID_CONV_ID_RE.test(String(newCoordId))) {
-      return {
-        ok: false,
-        spawnFailed: false,
-        timedOut: false,
-        error: "agentapi new-conversation returned no valid conversationId."
-      };
-    }
-
-    // Persist Coordinator binding BEFORE releasing lock or sending dispatch #2
-    db.selectProject({
-      projectId: cfg.projectId,
-      workspacePath: absWs,
-      bindCoordinatorConversationId: String(newCoordId)
-    });
-    broadcastSnapshot(absWs);
-    return {
-      ok: true,
-      alreadyBound: false,
-      spawned: true,
-      coordinatorConversationId: String(newCoordId),
-      projectId: cfg.projectId
-    };
-  })();
-
-  coordinatorStartLocks.set(absWs, p);
-  try {
-    return await p;
-  } finally {
-    if (coordinatorStartLocks.get(absWs) === p) {
-      coordinatorStartLocks.delete(absWs);
-    }
-  }
 }
 
 async function relayToCoordinator(
@@ -500,7 +371,7 @@ async function relayToCoordinator(
 
   const coordId = cfg.coordinatorConversationId;
   const relayText = `[PROJECT HUB DISPATCH id=${dispatch.dispatchId} nonce=${dispatch.nonce}] Call claim_hub_dispatch(workspacePath=${JSON.stringify(absWs)}, dispatchId=${JSON.stringify(dispatch.dispatchId)}, nonce=${JSON.stringify(dispatch.nonce)}) first and perform only the returned structured action.`;
-  const sendRes = await runAgentApi(["send-message", coordId, relayText], cfg.projectId, { cwd: absWs });
+  const sendRes = await runAgentApi(["send-message", coordId, relayText], { cwd: absWs });
 
   if (sendRes.ok) {
     return {
@@ -1561,7 +1432,7 @@ const server = http.createServer(async (req, res) => {
       if (!convId || !db.VALID_CONV_ID_RE.test(convId)) {
         return sendJson(res, 400, { error: "Invalid conversationId" });
       }
-      const out = await runAgentApi(["get-conversation-metadata", convId], body.projectId);
+      const out = await runAgentApi(["get-conversation-metadata", convId], { projectId: body.projectId || null });
       return sendJson(res, out && out.error ? 502 : 200, out);
     }
 
@@ -1575,7 +1446,7 @@ const server = http.createServer(async (req, res) => {
       const args = ["send-message"];
       if (body.title) args.push("--title", String(body.title));
       args.push(convId, message);
-      const out = await runAgentApi(args, body.projectId);
+      const out = await runAgentApi(args, { projectId: body.projectId || null });
       return sendJson(res, out && out.error ? 502 : 200, out);
     }
 
@@ -1603,7 +1474,10 @@ const server = http.createServer(async (req, res) => {
           activeWs = db.resolveActiveWorkspace();
         }
       }
-      const out = await runAgentApi(args, body.projectId, activeWs ? { cwd: activeWs } : {});
+      const out = await runAgentApi(args, {
+        projectId: body.projectId || null,
+        ...(activeWs ? { cwd: activeWs } : {})
+      });
       if (out && out.ok && !out.conversationId) {
         const extractedId = extractNewConversationId(out);
         if (extractedId) out.conversationId = extractedId;
@@ -1833,16 +1707,104 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/projects/create") {
+      const explicitRaw =
+        body.coordinatorConversationId !== undefined &&
+        body.coordinatorConversationId !== null &&
+        String(body.coordinatorConversationId).trim() !== ""
+          ? String(body.coordinatorConversationId).trim()
+          : "";
+      const bindCurrentRaw =
+        !explicitRaw && body.bindCurrentAsCoordinator
+          ? String(body.hostConversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || "").trim()
+          : "";
+      const explicitCoordId = explicitRaw || bindCurrentRaw || null;
+      if (explicitCoordId && !db.VALID_CONV_ID_RE.test(explicitCoordId)) {
+        return sendJson(res, 400, { error: "Invalid coordinatorConversationId" });
+      }
+
+      const rawWs = typeof body.workspacePath === "string" ? body.workspacePath.trim() : "";
+      const existingBefore = rawWs ? db.loadProjectConfig(path.resolve(rawWs)) : null;
+      const wasAlreadyBound = Boolean(existingBefore?.coordinatorConversationId);
+
       const created = db.createProject({
         name: body.name,
         workspacePath: body.workspacePath,
         goal: body.goal || "",
         instructions: body.instructions || "",
-        coordinatorConversationId: body.coordinatorConversationId || null,
+        coordinatorConversationId: explicitCoordId,
         createDirIfMissing: body.createDirIfMissing !== false
       });
-      broadcastSnapshot(created.workspacePath);
-      return sendJson(res, 200, created);
+
+      let ensureRes = null;
+      const shouldAutoSpawn =
+        body.autoStartCoordinator !== false &&
+        !created.config.coordinatorConversationId &&
+        created.config.status === "active";
+
+      try {
+        if (shouldAutoSpawn) {
+          try {
+            ensureRes = await ensureCoordinatorBound(created.workspacePath, {
+              autoSpawn: true,
+              hostProjectId: body.hostProjectId || null,
+              hostConversationId: body.hostConversationId || null,
+              onBound: null
+            });
+          } catch (spawnErr) {
+            ensureRes = {
+              ok: false,
+              alreadyBound: false,
+              spawned: false,
+              coordinatorStatus: "spawn_failed",
+              spawnFailed: false,
+              timedOut: false,
+              error: spawnErr?.message || String(spawnErr)
+            };
+          }
+        }
+      } finally {
+        broadcastSnapshot(created.workspacePath);
+      }
+
+      const freshConfig = db.loadProjectConfig(created.workspacePath) || created.config;
+      let coordinatorStatus = "skipped";
+      let coordinatorAlreadyBound = false;
+      let coordinatorSpawned = false;
+      let coordinatorError = null;
+      let spawnFailed = false;
+      let timedOut = false;
+
+      if (explicitCoordId) {
+        coordinatorStatus = "bound_explicit";
+      } else if (wasAlreadyBound && !ensureRes?.spawned) {
+        coordinatorStatus = "already_bound";
+        coordinatorAlreadyBound = true;
+      } else if (shouldAutoSpawn) {
+        if (ensureRes?.spawned) {
+          coordinatorStatus = "spawned";
+          coordinatorSpawned = true;
+        } else if (ensureRes?.alreadyBound) {
+          coordinatorStatus = "already_bound";
+          coordinatorAlreadyBound = true;
+        } else {
+          coordinatorStatus = ensureRes?.timedOut ? "timed_out" : "spawn_failed";
+          coordinatorError = ensureRes?.error || "Failed to start Coordinator conversation.";
+          spawnFailed = Boolean(ensureRes?.spawnFailed);
+          timedOut = Boolean(ensureRes?.timedOut);
+        }
+      }
+
+      return sendJson(res, 200, {
+        ...created,
+        config: freshConfig,
+        coordinatorConversationId: freshConfig.coordinatorConversationId || null,
+        coordinatorSpawned,
+        coordinatorAlreadyBound,
+        coordinatorStatus,
+        coordinatorError,
+        spawnFailed,
+        timedOut
+      });
     }
 
     if (pathname === "/api/projects/select") {
@@ -1905,7 +1867,11 @@ const server = http.createServer(async (req, res) => {
           error: `Project '${cfg.name}' is ${cfg.status.toUpperCase()}. Resume it before starting Coordinator.`
         });
       }
-      const ensureRes = await ensureCoordinatorBound(ws, { autoSpawn: body.autoSpawn !== false });
+      const ensureRes = await ensureCoordinatorBound(ws, {
+        autoSpawn: body.autoSpawn !== false,
+        hostProjectId: body.hostProjectId || null,
+        hostConversationId: body.hostConversationId || null
+      });
       if (!ensureRes.ok) {
         return sendJson(res, 502, {
           ok: false,
