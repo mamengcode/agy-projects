@@ -40,7 +40,11 @@ async function resolveHostProjectIdInUi() {
         null;
       const rawPid = meta?.projectId || meta?.project_id || "";
       const pid = typeof rawPid === "string" ? rawPid.trim() : "";
-      if (pid) resolvedHostProjectId = pid;
+      const isInternalPid =
+        Boolean(pid) &&
+        ((state?.config?.projectId && state.config.projectId === pid) ||
+          (Array.isArray(state?.projects) && state.projects.some((p) => p && p.projectId === pid)));
+      if (pid && !isInternalPid) resolvedHostProjectId = pid;
       return resolvedHostProjectId;
     } catch {
       return "";
@@ -1715,7 +1719,15 @@ async function openCoordinatorChat() {
       await refreshState();
       return;
     }
-    showToast("Coordinator ensured; open from host chat to interact.");
+    lastCoordinatorAttempt = {
+      projectId: cfg.projectId,
+      status: res?.timedOut ? "timed_out" : "spawn_failed",
+      error: res?.error || "Coordinator launch returned no conversation ID. Click Start Coordinator to retry."
+    };
+    showToast(lastCoordinatorAttempt.error, true);
+    if (state.config?.projectId === cfg.projectId) {
+      renderOverview(state.config, state.threads || []);
+    }
   } catch (err) {
     lastCoordinatorAttempt = {
       projectId: cfg.projectId,
@@ -4817,26 +4829,21 @@ async function submitRolloverCoordinator({ summary, newConvId }) {
         hostConversationId: HOST_CONVERSATION_ID || null
       });
       nextConvId = ensureRes?.coordinatorConversationId || "";
-      if (nextConvId) lastCoordinatorAttempt = null;
-    } catch {}
-    if (!nextConvId && window.sidecar?.agent && typeof window.sidecar.agent.startConversation === "function") {
-      try {
-        const handoff = state.wrapupCheckpoint
-          ? `Continue as Coordinator for "${state.config.name}" in ${state.workspacePath}.\n\n${state.wrapupCheckpoint}`
-          : `Continue as Coordinator for "${state.config.name}" in ${state.workspacePath}. Call get_project_overview first.`;
-        const started = await window.sidecar.agent.startConversation(handoff, `${state.config.name} Coordinator`);
-        nextConvId =
-          started?.conversationId ||
-          started?.response?.conversationId ||
-          started?.response?.newConversation?.conversationId ||
-          "";
-        if (nextConvId) {
-          await api("/api/projects/select", {
-            projectId: state.config.projectId,
-            bindCoordinatorConversationId: nextConvId
-          });
-        }
-      } catch {}
+      if (nextConvId) {
+        lastCoordinatorAttempt = null;
+      } else {
+        lastCoordinatorAttempt = {
+          projectId: state.config.projectId,
+          status: ensureRes?.timedOut ? "timed_out" : "spawn_failed",
+          error: ensureRes?.error || "Replacement Coordinator launch returned no conversation ID."
+        };
+      }
+    } catch (err) {
+      lastCoordinatorAttempt = {
+        projectId: state.config.projectId,
+        status: "spawn_failed",
+        error: err?.message || "Could not launch replacement Coordinator session."
+      };
     }
   }
   return nextConvId;
@@ -4845,12 +4852,22 @@ async function submitRolloverCoordinator({ summary, newConvId }) {
 registerFormHandler("form-rollover", async () => {
   const summary = document.getElementById("ro-summary").value.trim();
   const manualNewConvId = document.getElementById("ro-new-conv").value.trim();
+  const wasActive = state.config?.status === "active";
   const newConvId = await submitRolloverCoordinator({ summary, newConvId: manualNewConvId });
   closeDialog("dlg-rollover");
   document.getElementById("ro-summary").value = "";
   document.getElementById("ro-new-conv").value = "";
-  showToast(newConvId ? `Rolled over Coordinator to ${newConvId}` : "Previous Coordinator archived; ready to bind new chat");
-  if (newConvId) openConversationInHost(newConvId, "Coordinator");
+  if (newConvId) {
+    showToast(`Rolled over Coordinator to ${newConvId}`);
+    openConversationInHost(newConvId, "Coordinator");
+  } else if (wasActive && lastCoordinatorAttempt?.error) {
+    showToast(
+      `Archived previous Coordinator, but replacement launch failed: ${lastCoordinatorAttempt.error} Click Start Coordinator to retry.`,
+      true
+    );
+  } else {
+    showToast("Previous Coordinator archived; ready to bind new chat");
+  }
   await refreshState();
 });
 

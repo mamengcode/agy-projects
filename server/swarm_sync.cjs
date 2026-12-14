@@ -812,7 +812,7 @@ function readJsonObjSafe(filePath) {
  */
 function readActiveSwarmState(workspacePath, opts = {}) {
   const dbMod = getDbMod();
-  const absWs = workspacePath ? path.resolve(workspacePath) : "";
+  const absWs = workspacePath ? dbMod.resolveRealPathWithAncestor(workspacePath) : "";
   const cfg = opts.coordinatorConversationId ? null : (absWs && dbMod.hasProjectInitialized(absWs) ? dbMod.loadProjectConfig(absWs) : null);
   const coordId = opts.coordinatorConversationId ?? cfg?.coordinatorConversationId ?? null;
   const appDataDir = opts.appDataDir || dbMod.getAppDataDir();
@@ -893,7 +893,12 @@ function readActiveSwarmState(workspacePath, opts = {}) {
       conversation_id: m.conversation_id ? String(m.conversation_id) : "",
       model: m.model ? String(m.model) : "",
       wake_mode: m.wake_mode ? String(m.wake_mode) : "",
-      workspace_mode: typeof m.workspace_mode === "string" ? m.workspace_mode : "",
+      workspace_mode:
+        typeof m.workspace_mode === "string" && m.workspace_mode.trim()
+          ? m.workspace_mode.trim()
+          : typeof m.workspace === "string" && m.workspace.trim()
+            ? m.workspace.trim()
+            : "",
       killed: Boolean(m.killed || m.desired_state === "KILLED" || m.phase === "KILLED"),
       status,
       steps: tr.summary?.steps || 0,
@@ -937,7 +942,7 @@ function readActiveSwarmState(workspacePath, opts = {}) {
  */
 function getThreadBoardMessages(workspacePath, threadId, opts = {}) {
   const dbMod = getDbMod();
-  const absWs = path.resolve(workspacePath);
+  const absWs = dbMod.resolveRealPathWithAncestor(workspacePath);
   const db = dbMod.openProjectDb(absWs);
   const thread = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(threadId);
   if (!thread) {
@@ -995,7 +1000,8 @@ function getThreadBoardMessages(workspacePath, threadId, opts = {}) {
  * Read project-wide Swarm Board state, roster metadata, and filtered visible messages.
  */
 function getProjectSwarmBoard(workspacePath, opts = {}) {
-  const absWs = path.resolve(workspacePath);
+  const dbMod = getDbMod();
+  const absWs = dbMod.resolveRealPathWithAncestor(workspacePath);
   const snap = readActiveSwarmState(absWs, opts);
   const member = typeof opts.member === "string" ? opts.member.trim() : "";
   const rawMsgs = Array.isArray(snap.messages) ? snap.messages : [];
@@ -1175,6 +1181,10 @@ function buildPlanForMember({
   const nextLastMessage = latestPost ? formatSwarmLastMessage(latestPost) : (row ? row.swarm_last_message : null);
   const nextSwarmModel = m.model ? String(m.model) : (row ? row.swarm_model : null);
   const nextConvId = m.conversation_id ? String(m.conversation_id) : (row ? row.conversation_id : null);
+  const nextWorkspaceMode =
+    row && row.workspace_mode === "worktree" && row.worktree_path
+      ? "worktree"
+      : m.workspace_mode || "inherit";
   let nextActiveDispatchId = row ? row.active_dispatch_id : null;
 
   // Per-action fallback matching for pending/claimed dispatches
@@ -1321,6 +1331,34 @@ function buildPlanForMember({
     }
 
     // 4. Active wake edge (require mention newer than BOTH swarm_handled_seq and member's last post)
+    const newlyBoundSuggested = Boolean(
+      row && !row.swarm_member_name && !row.conversation_id && nextBucket === "suggested"
+    );
+    if (
+      !edgeApplied &&
+      cfgStatus === "active" &&
+      newlyBoundSuggested &&
+      !spawnMatchedByDispatch
+    ) {
+      if (liveSwarmState === "waiting" && m.steps > 0 && !hasInFlightDispatch) {
+        nextBucket = "idle";
+        nextServerStatus = "idle";
+        nextWorkingSince = null;
+        if (Number(boardHead || 0) > nextHandledSeq) {
+          nextHandledSeq = Number(boardHead || 0);
+        }
+      } else {
+        nextBucket = "working";
+        nextServerStatus = "working";
+        nextBlockingQuestion = null;
+        nextBlockingIsError = 0;
+        nextWorkingSince = (row && row.working_since) || nowTs;
+        const briefSeq = findBriefSeqForMember(msgs, name);
+        if (briefSeq > nextHandledSeq) nextHandledSeq = briefSeq;
+      }
+      edgeApplied = true;
+    }
+
     if (
       !edgeApplied &&
       cfgStatus === "active" &&
@@ -1402,6 +1440,7 @@ function buildPlanForMember({
     nextLastMessage,
     nextSwarmModel,
     nextConvId,
+    nextWorkspaceMode,
     nextActiveDispatchId,
     nextOriginCoordId: coordId,
     dispatchesToMatch
@@ -1415,7 +1454,7 @@ function buildPlanForMember({
  */
 function syncSwarmIntoProjectDb(workspacePath, opts = {}) {
   const dbMod = getDbMod();
-  const absWs = path.resolve(workspacePath);
+  const absWs = dbMod.resolveRealPathWithAncestor(workspacePath);
   if (!dbMod.hasProjectInitialized(absWs)) {
     return { synced: false, reason: "uninitialized", changes: 0 };
   }
@@ -1459,6 +1498,30 @@ function syncSwarmIntoProjectDb(workspacePath, opts = {}) {
           row = candidate;
         } else {
           verifiedBrief = null;
+        }
+      }
+    }
+    if (!row) {
+      const coordBriefText = findCoordinatorBriefTextForMember(swarmState.messages, m.name);
+      const explicitIds = dbMod.extractExplicitBriefThreadIds(coordBriefText);
+      const planThreadId = dbMod.findPlanThreadIdForMember(swarmState.swarmDir, m.name, absWs);
+      const hintIds = [...explicitIds];
+      if (planThreadId && !hintIds.includes(planThreadId)) {
+        hintIds.push(planThreadId);
+      }
+      for (const hintId of hintIds) {
+        const candidate = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(hintId);
+        if (!candidate) continue;
+        const sameConv = Boolean(
+          candidate.conversation_id && m.conversation_id && candidate.conversation_id === m.conversation_id
+        );
+        const unownedConv = !candidate.conversation_id && candidate.ui_bucket !== "resolved";
+        const compatibleMember =
+          !candidate.swarm_member_name ||
+          candidate.swarm_member_name.toLowerCase() === String(m.name || "").toLowerCase();
+        if ((unownedConv || sameConv) && compatibleMember) {
+          row = candidate;
+          break;
         }
       }
     }
@@ -1618,6 +1681,7 @@ function syncSwarmIntoProjectDb(workspacePath, opts = {}) {
             working_since = ?,
             resolved_at = ?,
             conversation_id = ?,
+            workspace_mode = ?,
             swarm_member_name = ?,
             swarm_model = ?,
             swarm_state = ?,
@@ -1639,6 +1703,7 @@ function syncSwarmIntoProjectDb(workspacePath, opts = {}) {
           plan.nextWorkingSince ?? null,
           plan.nextResolvedAt ?? null,
           plan.nextConvId ?? null,
+          plan.nextWorkspaceMode,
           m.name,
           plan.nextSwarmModel ?? null,
           plan.nextSwarmState,
@@ -1679,6 +1744,18 @@ function findLatestPostByAgent(msgs, agentName) {
   return latest;
 }
 
+function findCoordinatorBriefTextForMember(msgs, memberName) {
+  const startRe = new RegExp(`^\\s*@${escapeRegExp(memberName)}(?=\\s|$)`, "i");
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const msg = msgs[i];
+    if (!msg || controlOf(msg) || msg.kind !== "brief") continue;
+    if (String(msg.agent || "") !== "coordinator") continue;
+    const text = String(msg.text || "");
+    if (startRe.test(text)) return text;
+  }
+  return "";
+}
+
 function findAnyBriefTextForMember(msgs, memberName) {
   const startRe = new RegExp(`^\\s*@${escapeRegExp(memberName)}(?=\\s|$)`, "i");
   for (let i = msgs.length - 1; i >= 0; i--) {
@@ -1715,11 +1792,13 @@ function hasRowDiff(row, plan, memberName) {
     plan.nextHandledSeq !== Number(row.swarm_handled_seq || 0) ||
     (plan.nextLastMessage ?? null) !== (row.swarm_last_message ?? null) ||
     (plan.nextActiveDispatchId ?? null) !== (row.active_dispatch_id ?? null) ||
+    plan.nextWorkspaceMode !== (row.workspace_mode ?? null) ||
     row.execution_backend !== "swarm"
   );
 }
 
 function collectNeededRegistryBindings(db, absWs, projectId, workerMembers, reg) {
+  const dbMod = getDbMod();
   const out = [];
   const boundMap = reg?.boundConversations || {};
   for (const m of workerMembers) {
@@ -1730,7 +1809,8 @@ function collectNeededRegistryBindings(db, absWs, projectId, workerMembers, reg)
     const same =
       cur &&
       cur.workspacePath &&
-      path.resolve(cur.workspacePath) === absWs &&
+      dbMod.sameWorkspacePath(cur.workspacePath, absWs) &&
+      dbMod.resolveRealPathWithAncestor(cur.workspacePath) === absWs &&
       cur.role === "worker" &&
       (cur.threadId || null) === row.thread_id &&
       (cur.projectId || null) === (projectId || null);

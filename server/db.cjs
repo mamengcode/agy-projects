@@ -40,6 +40,67 @@ function parseDispatchMarker(text) {
   return m ? { threadId: m[1], dispatchId: m[2] } : null;
 }
 
+const EXPLICIT_BRIEF_THREAD_LABEL_RE =
+  /\bthread(?:[\s_-]*id)?[\s`*'"]*[:=][\s`*'"]*(t-[a-zA-Z0-9_-]{4,48})\b/gi;
+const EXPLICIT_BRIEF_THREAD_PAREN_RE =
+  /(?:`\(\s*(t-[a-zA-Z0-9_-]{4,48})\s*\)`|\([\s`*'"]*(t-[a-zA-Z0-9_-]{4,48})\b)/gi;
+
+function extractExplicitBriefThreadIds(text) {
+  if (typeof text !== "string" || !text) return [];
+  const out = [];
+  const seen = new Set();
+  const pushId = (raw) => {
+    const id = String(raw || "").trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  for (const m of text.matchAll(EXPLICIT_BRIEF_THREAD_LABEL_RE)) {
+    pushId(m[1]);
+  }
+  for (const m of text.matchAll(EXPLICIT_BRIEF_THREAD_PAREN_RE)) {
+    pushId(m[1] || m[2]);
+  }
+  return out;
+}
+
+function parseExplicitBriefThreadId(text) {
+  const ids = extractExplicitBriefThreadIds(text);
+  return ids.length > 0 ? ids[0] : null;
+}
+
+function findPlanThreadIdForMember(swarmDir, memberName, workspacePath = null) {
+  const mName = String(memberName || "").trim();
+  if (!mName) return null;
+  const mLower = mName.toLowerCase();
+  const candidates = [];
+  if (swarmDir) candidates.push(path.join(swarmDir, "plan.json"));
+  if (workspacePath) candidates.push(path.join(workspacePath, ".system_generated", "swarm", "plan.json"));
+  for (const planPath of candidates) {
+    const plan = readJsonSafe(planPath, null);
+    if (!plan || !Array.isArray(plan.threads)) continue;
+    const exact = plan.threads.find(
+      (t) =>
+        t &&
+        typeof t.id === "string" &&
+        /^t-[a-zA-Z0-9_-]{4,48}$/i.test(t.id.trim()) &&
+        Array.isArray(t.tasks) &&
+        t.tasks.some((task) => typeof task === "string" && task.trim() === mName)
+    );
+    if (exact) return exact.id.trim();
+    const ci = plan.threads.find(
+      (t) =>
+        t &&
+        typeof t.id === "string" &&
+        /^t-[a-zA-Z0-9_-]{4,48}$/i.test(t.id.trim()) &&
+        Array.isArray(t.tasks) &&
+        t.tasks.some((task) => typeof task === "string" && task.trim().toLowerCase() === mLower)
+    );
+    if (ci) return ci.id.trim();
+  }
+  return null;
+}
+
 function normalizeRole(role) {
   const r = String(role || "explorer").trim().toLowerCase();
   if (!r) return "explorer";
@@ -368,14 +429,27 @@ function writeTextAtomic(filePath, content, mode = 0o644) {
   fs.renameSync(tmpPath, filePath);
 }
 
-function resolveRealPathWithAncestor(targetPath) {
+function resolveRealPathWithAncestor(targetPath, depth = 0) {
   const abs = path.resolve(String(targetPath || ""));
+  if (depth > 16) {
+    return path.join(path.parse(abs).root, ".agy-symlink-loop-blocked", path.basename(abs) || "target");
+  }
   try {
     return fs.realpathSync.native(abs);
   } catch {
     const tail = [];
     let curr = abs;
     while (curr && curr !== path.dirname(curr)) {
+      try {
+        if (fs.lstatSync(curr).isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(curr);
+          const realParent = resolveRealPathWithAncestor(path.dirname(curr), depth + 1);
+          const resolvedLink = path.isAbsolute(linkTarget)
+            ? linkTarget
+            : path.resolve(realParent, linkTarget);
+          return resolveRealPathWithAncestor(path.join(resolvedLink, ...tail), depth + 1);
+        }
+      } catch {}
       const parent = path.dirname(curr);
       tail.unshift(path.basename(curr));
       curr = parent;
@@ -391,6 +465,19 @@ function resolveRealPathWithAncestor(targetPath) {
 function pathsEqual(a, b) {
   const pa = path.resolve(a);
   const pb = path.resolve(b);
+  if (process.platform === "darwin" || process.platform === "win32") {
+    return pa.toLowerCase() === pb.toLowerCase();
+  }
+  return pa === pb;
+}
+
+function sameWorkspacePath(a, b) {
+  if (!a || !b) return false;
+  const strA = String(a).trim();
+  const strB = String(b).trim();
+  if (!strA || !strB) return false;
+  const pa = resolveRealPathWithAncestor(strA);
+  const pb = resolveRealPathWithAncestor(strB);
   if (process.platform === "darwin" || process.platform === "win32") {
     return pa.toLowerCase() === pb.toLowerCase();
   }
@@ -654,10 +741,11 @@ function updateRegistry(mutator) {
 function syncConversationBinding(conversationId, bindingEntry) {
   const cid = String(conversationId || "").trim();
   if (!cid || !bindingEntry || !bindingEntry.workspacePath) return null;
+  const canonWs = resolveRealPathWithAncestor(bindingEntry.workspacePath);
   let result = null;
   updateRegistry((reg) => {
     result = {
-      workspacePath: path.resolve(bindingEntry.workspacePath),
+      workspacePath: canonWs,
       role: bindingEntry.role === "coordinator" ? "coordinator" : "worker",
       threadId: bindingEntry.threadId || null,
       projectId: bindingEntry.projectId || null
@@ -682,29 +770,37 @@ function removeConversationBinding(conversationId) {
 }
 
 function selectProject({ projectId = null, workspacePath = null, bindCoordinatorConversationId = null } = {}) {
+  const canonInputWs =
+    workspacePath !== undefined && workspacePath !== null && String(workspacePath).trim() !== ""
+      ? resolveRealPathWithAncestor(String(workspacePath).trim())
+      : null;
   let target = null;
+  let targetWs = null;
   updateRegistry((reg) => {
     target = reg.projects.find(
       (p) =>
-        (projectId && p.projectId === projectId) ||
-        (workspacePath && path.resolve(p.workspacePath) === path.resolve(workspacePath))
+        p &&
+        ((projectId && p.projectId === projectId) ||
+          (canonInputWs && p.workspacePath && sameWorkspacePath(p.workspacePath, canonInputWs)))
     );
     if (!target) {
       throw new Error("Matching project not found in registry.");
     }
+    targetWs = resolveRealPathWithAncestor(target.workspacePath);
+    target.workspacePath = targetWs;
     reg.activeProjectId = target.projectId;
   });
   const bindId = bindCoordinatorConversationId ? String(bindCoordinatorConversationId).trim() : null;
   if (bindId) {
-    const cfg = loadProjectConfig(target.workspacePath);
+    const cfg = loadProjectConfig(targetWs);
     if (cfg) {
       cfg.coordinatorConversationId = bindId;
-      saveProjectConfig(target.workspacePath, cfg);
+      saveProjectConfig(targetWs, cfg);
     }
   }
   return {
-    selected: loadProjectConfig(target.workspacePath),
-    workspacePath: target.workspacePath,
+    selected: loadProjectConfig(targetWs),
+    workspacePath: targetWs,
     coordinatorBound: Boolean(bindId)
   };
 }
@@ -712,7 +808,7 @@ function selectProject({ projectId = null, workspacePath = null, bindCoordinator
 function unregisterProject({ projectId = null, workspacePath = null } = {}) {
   const pid = projectId ? String(projectId).trim() : null;
   const rawWs = workspacePath ? String(workspacePath).trim() : null;
-  const normWs = rawWs ? path.resolve(rawWs) : null;
+  const normWs = rawWs ? resolveRealPathWithAncestor(rawWs) : null;
   if (!pid && !normWs) {
     const err = new Error("projectId or workspacePath is required to unregister a project.");
     err.statusCode = 400;
@@ -727,7 +823,7 @@ function unregisterProject({ projectId = null, workspacePath = null } = {}) {
     const idx = reg.projects.findIndex((p) => {
       if (!p) return false;
       if (pid && p.projectId === pid) return true;
-      if (normWs && p.workspacePath && path.resolve(p.workspacePath) === normWs) return true;
+      if (normWs && p.workspacePath && sameWorkspacePath(p.workspacePath, normWs)) return true;
       return false;
     });
     if (idx === -1) {
@@ -739,7 +835,7 @@ function unregisterProject({ projectId = null, workspacePath = null } = {}) {
     reg.projects.splice(idx, 1);
 
     const removedPid = removed.projectId || null;
-    const removedWs = removed.workspacePath ? path.resolve(removed.workspacePath) : null;
+    const removedWs = removed.workspacePath ? resolveRealPathWithAncestor(removed.workspacePath) : null;
 
     if (reg.activeProjectId && removedPid && reg.activeProjectId === removedPid) {
       reg.activeProjectId = null;
@@ -749,9 +845,8 @@ function unregisterProject({ projectId = null, workspacePath = null } = {}) {
     if (isPlainObject(reg.boundConversations)) {
       for (const [cid, entry] of Object.entries(reg.boundConversations)) {
         if (!entry || typeof entry !== "object") continue;
-        const entryWs = entry.workspacePath ? path.resolve(entry.workspacePath) : null;
         const matchPid = Boolean(removedPid && entry.projectId && entry.projectId === removedPid);
-        const matchWs = Boolean(removedWs && entryWs && entryWs === removedWs);
+        const matchWs = Boolean(removedWs && entry.workspacePath && sameWorkspacePath(entry.workspacePath, removedWs));
         if (matchPid || matchWs) {
           delete reg.boundConversations[cid];
           prunedBindings++;
@@ -921,29 +1016,31 @@ function loadProjectConfig(workspacePath) {
 
 function saveProjectConfig(workspacePath, cfg) {
   validateInstructions(cfg.instructions);
+  const absWs = resolveRealPathWithAncestor(workspacePath);
   cfg.updatedAt = nowIso();
-  const cfgPath = path.join(getProjectDir(workspacePath), "config.json");
+  const cfgPath = path.join(getProjectDir(absWs), "config.json");
   writeJsonAtomic(cfgPath, cfg, 0o600);
 
   // Sync summary entry in global registry under lock
-  const absWs = path.resolve(workspacePath);
   const nextCoordId = cfg.coordinatorConversationId ? String(cfg.coordinatorConversationId).trim() : null;
   const staleWorkspaces = new Set();
   updateRegistry((reg) => {
-    const idx = reg.projects.findIndex((p) => p.projectId === cfg.projectId || path.resolve(p.workspacePath) === absWs);
+    const idx = reg.projects.findIndex(
+      (p) => p && (p.projectId === cfg.projectId || (p.workspacePath && sameWorkspacePath(p.workspacePath, absWs)))
+    );
     const prevCoordId = idx >= 0 ? reg.projects[idx]?.coordinatorConversationId : null;
     if (prevCoordId && prevCoordId !== nextCoordId) {
       delete reg.boundConversations[prevCoordId];
     }
     if (nextCoordId) {
       const prevBound = reg.boundConversations[nextCoordId];
-      if (prevBound?.workspacePath && path.resolve(prevBound.workspacePath) !== absWs) {
-        staleWorkspaces.add(path.resolve(prevBound.workspacePath));
+      if (prevBound?.workspacePath && !sameWorkspacePath(prevBound.workspacePath, absWs)) {
+        staleWorkspaces.add(resolveRealPathWithAncestor(prevBound.workspacePath));
       }
       for (const other of reg.projects) {
         if (!other || !other.workspacePath) continue;
-        const otherWs = path.resolve(other.workspacePath);
-        if (other.projectId === cfg.projectId || otherWs === absWs) continue;
+        const otherWs = resolveRealPathWithAncestor(other.workspacePath);
+        if (other.projectId === cfg.projectId || sameWorkspacePath(otherWs, absWs)) continue;
         if (other.coordinatorConversationId === nextCoordId) {
           other.coordinatorConversationId = null;
           other.updatedAt = cfg.updatedAt;
@@ -1509,6 +1606,7 @@ function openProjectDb(workspacePath) {
       producer_thread_id    TEXT REFERENCES threads(thread_id),
       title                 TEXT NOT NULL,
       rel_path              TEXT NOT NULL UNIQUE,
+      origin_source_path    TEXT,
       mime_type             TEXT NOT NULL,
       byte_size             INTEGER NOT NULL,
       page_count            INTEGER,
@@ -1623,6 +1721,9 @@ function openProjectDb(workspacePath) {
   ensureColumnExists(prCols, "pull_requests", "deletions", "INTEGER NOT NULL DEFAULT 0");
   ensureColumnExists(prCols, "pull_requests", "changed_files", "INTEGER NOT NULL DEFAULT 0");
 
+  const itemCols = new Set(db.prepare("PRAGMA table_info(library_items)").all().map((r) => r.name));
+  ensureColumnExists(itemCols, "library_items", "origin_source_path", "TEXT");
+
   const chunkCols = new Set(db.prepare("PRAGMA table_info(library_chunks)").all().map((r) => r.name));
   ensureColumnExists(chunkCols, "library_chunks", "header_mode", "TEXT NOT NULL DEFAULT 'structural_offline'");
 
@@ -1650,7 +1751,7 @@ function resolveSessionBinding(conversationId, workspacePaths = []) {
   if (Object.prototype.hasOwnProperty.call(reg.boundConversations, cid)) {
     const entry = reg.boundConversations[cid];
     if (entry && entry.workspacePath && hasProjectInitialized(entry.workspacePath)) {
-      const absWs = path.resolve(entry.workspacePath);
+      const absWs = resolveRealPathWithAncestor(entry.workspacePath);
       if (entry.role === "coordinator") {
         const cfg = loadProjectConfig(absWs);
         if (cfg && cfg.coordinatorConversationId === cid) {
@@ -1688,7 +1789,7 @@ function resolveSessionBinding(conversationId, workspacePaths = []) {
   // Step B: Direct match on Coordinator conversationId in registry projects[]
   const coordProj = reg.projects.find((p) => p && p.coordinatorConversationId === cid);
   if (coordProj && hasProjectInitialized(coordProj.workspacePath)) {
-    const absWs = path.resolve(coordProj.workspacePath);
+    const absWs = resolveRealPathWithAncestor(coordProj.workspacePath);
     syncConversationBinding(cid, {
       workspacePath: absWs,
       role: "coordinator",
@@ -1713,10 +1814,10 @@ function resolveSessionBinding(conversationId, workspacePaths = []) {
       const nextReg = loadRegistry();
       const candidates = new Set();
       for (const wp of workspacePaths || []) {
-        if (wp) candidates.add(path.resolve(wp));
+        if (wp) candidates.add(resolveRealPathWithAncestor(wp));
       }
       for (const p of nextReg.projects) {
-        if (p && p.workspacePath) candidates.add(path.resolve(p.workspacePath));
+        if (p && p.workspacePath) candidates.add(resolveRealPathWithAncestor(p.workspacePath));
       }
 
       let matchedBinding = null;
@@ -1792,7 +1893,7 @@ function resolveActiveWorkspace(explicitWorkspacePath, explicitProjectId) {
       ? String(explicitProjectId).trim()
       : "";
   if (trimmedWs) {
-    const absWs = path.resolve(trimmedWs);
+    const absWs = resolveRealPathWithAncestor(trimmedWs);
     if (!hasProjectInitialized(absWs)) {
       const err = new Error(
         `Explicit workspacePath '${absWs}' is not an initialized AGY Project. Initialize it first with create_project({ name, workspacePath }) or pass a valid project workspacePath.`
@@ -1806,7 +1907,7 @@ function resolveActiveWorkspace(explicitWorkspacePath, explicitProjectId) {
       const reg = loadRegistry();
       const regEntry = reg.projects.find((p) => p.projectId === trimmedPid);
       const matchesCfg = cfg?.projectId === trimmedPid;
-      const matchesReg = Boolean(regEntry && path.resolve(regEntry.workspacePath) === absWs);
+      const matchesReg = Boolean(regEntry && regEntry.workspacePath && sameWorkspacePath(regEntry.workspacePath, absWs));
       if (!matchesCfg && !matchesReg) {
         const err = new Error(
           `Explicit projectId '${trimmedPid}' does not match initialized AGY Project at workspacePath '${absWs}' (projectId '${cfg?.projectId || "unknown"}').`
@@ -1822,7 +1923,7 @@ function resolveActiveWorkspace(explicitWorkspacePath, explicitProjectId) {
   if (trimmedPid) {
     const found = reg.projects.find((p) => p.projectId === trimmedPid);
     if (found && hasProjectInitialized(found.workspacePath)) {
-      return path.resolve(found.workspacePath);
+      return resolveRealPathWithAncestor(found.workspacePath);
     }
     const err = new Error(
       `Explicit projectId '${trimmedPid}' does not match an initialized AGY Project.`
@@ -1833,10 +1934,10 @@ function resolveActiveWorkspace(explicitWorkspacePath, explicitProjectId) {
   }
   if (reg.activeProjectId) {
     const active = reg.projects.find((p) => p.projectId === reg.activeProjectId);
-    if (active && hasProjectInitialized(active.workspacePath)) return path.resolve(active.workspacePath);
+    if (active && hasProjectInitialized(active.workspacePath)) return resolveRealPathWithAncestor(active.workspacePath);
   }
   const firstValid = reg.projects.find((p) => hasProjectInitialized(p.workspacePath));
-  return firstValid ? path.resolve(firstValid.workspacePath) : null;
+  return firstValid ? resolveRealPathWithAncestor(firstValid.workspacePath) : null;
 }
 
 // ---------- Memory Management (<=200 lines & <=16k chars hard guard) ----------
@@ -2006,11 +2107,12 @@ function consolidateMemories(workspacePath) {
 
 function createProject({ name, workspacePath, goal = "", instructions = "", coordinatorConversationId = null, createDirIfMissing = true }) {
   validateInstructions(instructions);
-  const absWs = path.resolve(workspacePath);
-  if (!fs.existsSync(absWs)) {
-    if (!createDirIfMissing) throw new Error(`Workspace directory does not exist: ${absWs}`);
-    fs.mkdirSync(absWs, { recursive: true });
+  const preAbsWs = resolveRealPathWithAncestor(workspacePath);
+  if (!fs.existsSync(preAbsWs)) {
+    if (!createDirIfMissing) throw new Error(`Workspace directory does not exist: ${preAbsWs}`);
+    fs.mkdirSync(preAbsWs, { recursive: true });
   }
+  const absWs = resolveRealPathWithAncestor(preAbsWs);
 
   const pDir = getProjectDir(absWs);
   fs.mkdirSync(path.join(pDir, "library", "inputs"), { recursive: true });
@@ -4047,128 +4149,206 @@ function registerThread(workspacePath, payload) {
   const cfg = loadProjectConfig(workspacePath);
   const ts = nowIso();
   const id = payload.threadId || `t-${crypto.randomUUID().slice(0, 8)}`;
-  const existing = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(id);
-  checkThreadQuota(workspacePath, { skipCounts: Boolean(existing && existing.ui_bucket === "working") });
+  const preExisting = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(id);
+  const preConvOwner = payload.conversationId
+    ? db.prepare("SELECT * FROM threads WHERE conversation_id = ?").get(payload.conversationId)
+    : null;
+  const isPreTransientSwarm = Boolean(
+    preConvOwner &&
+      preConvOwner.thread_id !== id &&
+      /^swarm-[a-f0-9]{8}$/i.test(String(preConvOwner.thread_id))
+  );
+  checkThreadQuota(workspacePath, {
+    skipCounts: Boolean(
+      (preExisting && preExisting.ui_bucket === "working") ||
+        (isPreTransientSwarm && preConvOwner.ui_bucket === "working")
+    )
+  });
 
-  const role = normalizeRole(payload.role || "implementer");
-  const wsMode = payload.workspaceMode || cfg?.orchestration?.defaultWorkspaceMode || "share";
   const preWorktreesMap = loadPreThreadWorktreesMap(workspacePath, id, db);
-  let mergedWorktreesMap = { ...preWorktreesMap };
-  if (existing?.worktrees_json) {
-    try {
-      const exMap = JSON.parse(existing.worktrees_json);
-      if (isPlainObject(exMap)) mergedWorktreesMap = { ...mergedWorktreesMap, ...exMap };
-    } catch {}
-  }
-  const firstPreEntry = Object.values(mergedWorktreesMap)[0] || null;
-  const validatedWorktreePath = payload.worktreePath
+  const explicitValidatedWorktreePath = payload.worktreePath
     ? validateWorktreePath(workspacePath, payload.worktreePath, db)
-    : (existing?.worktree_path || firstPreEntry?.worktreePath || null);
-  const resolvedRepoId = payload.repoId || existing?.repo_id || firstPreEntry?.repoId || null;
-  const resolvedBranchName = payload.branchName || existing?.branch_name || firstPreEntry?.branchName || null;
-  const mergedWorktreesJson = JSON.stringify(mergedWorktreesMap);
-  const execBackend = payload.executionBackend
-    ? String(payload.executionBackend)
-    : existing?.execution_backend || "subagent";
-  const swarmMemberName = payload.swarmMemberName !== undefined ? (payload.swarmMemberName || null) : (existing?.swarm_member_name || null);
-  const swarmModel =
-    payload.swarmModel !== undefined
-      ? normalizeExplicitModel(payload.swarmModel)
-      : normalizeExplicitModel(existing?.swarm_model);
-  const model = resolveConfiguredThreadModel(cfg, role, payload.model, swarmModel, existing?.model);
-  const swarmState = payload.swarmState !== undefined ? (payload.swarmState || null) : (existing?.swarm_state || null);
-  const swarmOriginCoordId =
-    payload.swarmOriginCoordinatorId !== undefined
-      ? (payload.swarmOriginCoordinatorId || null)
-      : (existing?.swarm_origin_coordinator_id || null);
+    : null;
 
-  if (existing) {
-    const nextWorkingSince = existing.ui_bucket === "working" ? (existing.working_since || existing.updated_at || ts) : ts;
-    db.prepare(`
-      UPDATE threads SET
-        title = COALESCE(?, title),
-        description = COALESCE(?, description),
-        role = ?,
-        ui_bucket = 'working',
-        server_status = 'working',
-        pre_pause_bucket = NULL,
-        blocking_question = NULL,
-        blocking_is_error = 0,
-        conversation_id = COALESCE(?, conversation_id),
-        model = ?,
-        workspace_mode = ?,
-        repo_id = COALESCE(?, repo_id),
-        branch_name = COALESCE(?, branch_name),
-        worktree_path = COALESCE(?, worktree_path),
-        worktrees_json = ?,
-        owned_globs_json = COALESCE(?, owned_globs_json),
-        swarm_member_name = ?,
-        swarm_model = ?,
-        swarm_state = ?,
-        swarm_origin_coordinator_id = ?,
-        execution_backend = ?,
-        working_since = ?,
-        updated_at = ?
-      WHERE thread_id = ?
-    `).run(
-      payload.title || null,
-      payload.description || null,
-      role,
-      payload.conversationId || null,
-      model,
-      wsMode,
-      resolvedRepoId,
-      resolvedBranchName,
-      validatedWorktreePath,
-      mergedWorktreesJson,
-      Array.isArray(payload.ownedGlobs) ? JSON.stringify(payload.ownedGlobs) : null,
-      swarmMemberName,
-      swarmModel,
-      swarmState,
-      swarmOriginCoordId,
-      execBackend,
-      nextWorkingSince,
-      ts,
-      id
+  let prevBoundConvToClear = null;
+
+  swarmSync.runImmediateTx(db, () => {
+    const existing = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(id);
+    let rehomedSwarm = null;
+    if (payload.conversationId) {
+      const convOwner = db.prepare("SELECT * FROM threads WHERE conversation_id = ?").get(payload.conversationId);
+      if (convOwner && convOwner.thread_id !== id && /^swarm-[a-f0-9]{8}$/i.test(String(convOwner.thread_id))) {
+        rehomedSwarm = convOwner;
+        db.prepare("UPDATE threads SET conversation_id = NULL WHERE thread_id = ?").run(convOwner.thread_id);
+      }
+    }
+
+    const role = normalizeRole(payload.role || existing?.role || rehomedSwarm?.role || "implementer");
+    let mergedWorktreesMap = { ...preWorktreesMap };
+    if (existing?.worktrees_json) {
+      try {
+        const exMap = JSON.parse(existing.worktrees_json);
+        if (isPlainObject(exMap)) mergedWorktreesMap = { ...mergedWorktreesMap, ...exMap };
+      } catch {}
+    }
+    const firstPreEntry = Object.values(mergedWorktreesMap)[0] || null;
+    const validatedWorktreePath =
+      explicitValidatedWorktreePath || existing?.worktree_path || firstPreEntry?.worktreePath || null;
+    const wsMode =
+      payload.workspaceMode ||
+      (existing?.workspace_mode === "worktree" && validatedWorktreePath
+        ? "worktree"
+        : rehomedSwarm?.workspace_mode ||
+          existing?.workspace_mode ||
+          cfg?.orchestration?.defaultWorkspaceMode ||
+          "share");
+    const resolvedRepoId = payload.repoId || existing?.repo_id || firstPreEntry?.repoId || null;
+    const resolvedBranchName = payload.branchName || existing?.branch_name || firstPreEntry?.branchName || null;
+    const mergedWorktreesJson = JSON.stringify(mergedWorktreesMap);
+    const execBackend = payload.executionBackend
+      ? String(payload.executionBackend)
+      : rehomedSwarm
+        ? "swarm"
+        : existing?.execution_backend || "subagent";
+    const swarmMemberName =
+      payload.swarmMemberName !== undefined
+        ? payload.swarmMemberName || null
+        : existing?.swarm_member_name || rehomedSwarm?.swarm_member_name || null;
+    const swarmModel =
+      payload.swarmModel !== undefined
+        ? normalizeExplicitModel(payload.swarmModel)
+        : normalizeExplicitModel(existing?.swarm_model) || normalizeExplicitModel(rehomedSwarm?.swarm_model);
+    const model = resolveConfiguredThreadModel(cfg, role, payload.model, swarmModel, existing?.model);
+    const swarmState =
+      payload.swarmState !== undefined
+        ? payload.swarmState || null
+        : existing?.swarm_state || rehomedSwarm?.swarm_state || null;
+    const swarmOriginCoordId =
+      payload.swarmOriginCoordinatorId !== undefined
+        ? payload.swarmOriginCoordinatorId || null
+        : existing?.swarm_origin_coordinator_id || rehomedSwarm?.swarm_origin_coordinator_id || null;
+    const swarmLastSeq = Math.max(
+      Number(existing?.swarm_last_seq || 0),
+      Number(rehomedSwarm?.swarm_last_seq || 0)
     );
-  } else {
-    db.prepare(`
-      INSERT INTO threads (
-        thread_id, title, description, role, ui_bucket, server_status,
-        conversation_id, model, workspace_mode, repo_id, branch_name,
-        worktree_path, worktrees_json, owned_globs_json, swarm_member_name, swarm_model,
-        swarm_state, swarm_origin_coordinator_id, execution_backend,
-        created_at, updated_at, working_since
-      ) VALUES (?, ?, ?, ?, 'working', 'working', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      String(payload.title || "Worker Thread"),
-      String(payload.description || ""),
-      role,
-      payload.conversationId || null,
-      model,
-      wsMode,
-      resolvedRepoId,
-      resolvedBranchName || `project/${id}`,
-      validatedWorktreePath,
-      mergedWorktreesJson,
-      JSON.stringify(Array.isArray(payload.ownedGlobs) ? payload.ownedGlobs : []),
-      swarmMemberName,
-      swarmModel,
-      swarmState,
-      swarmOriginCoordId,
-      execBackend,
-      ts,
-      ts,
-      ts
+    const swarmHandledSeq = Math.max(
+      Number(existing?.swarm_handled_seq || 0),
+      Number(rehomedSwarm?.swarm_handled_seq || 0)
     );
-  }
-  if (existing && existing.conversation_id && payload.conversationId && existing.conversation_id !== payload.conversationId) {
-    removeConversationBinding(existing.conversation_id);
+    const swarmLastMessage = existing?.swarm_last_message || rehomedSwarm?.swarm_last_message || null;
+
+    if (existing) {
+      if (existing.conversation_id && payload.conversationId && existing.conversation_id !== payload.conversationId) {
+        prevBoundConvToClear = existing.conversation_id;
+      }
+      const nextWorkingSince =
+        existing.ui_bucket === "working"
+          ? existing.working_since || existing.updated_at || ts
+          : rehomedSwarm?.working_since || ts;
+      db.prepare(`
+        UPDATE threads SET
+          title = COALESCE(?, title),
+          description = COALESCE(?, description),
+          role = ?,
+          ui_bucket = 'working',
+          server_status = 'working',
+          pre_pause_bucket = NULL,
+          blocking_question = NULL,
+          blocking_is_error = 0,
+          conversation_id = COALESCE(?, conversation_id),
+          model = ?,
+          workspace_mode = ?,
+          repo_id = COALESCE(?, repo_id),
+          branch_name = COALESCE(?, branch_name),
+          worktree_path = COALESCE(?, worktree_path),
+          worktrees_json = ?,
+          owned_globs_json = COALESCE(?, owned_globs_json),
+          swarm_member_name = ?,
+          swarm_model = ?,
+          swarm_state = ?,
+          swarm_origin_coordinator_id = ?,
+          swarm_last_seq = ?,
+          swarm_handled_seq = ?,
+          swarm_last_message = COALESCE(?, swarm_last_message),
+          execution_backend = ?,
+          working_since = ?,
+          updated_at = ?
+        WHERE thread_id = ?
+      `).run(
+        payload.title || null,
+        payload.description || null,
+        role,
+        payload.conversationId || null,
+        model,
+        wsMode,
+        resolvedRepoId,
+        resolvedBranchName,
+        validatedWorktreePath,
+        mergedWorktreesJson,
+        Array.isArray(payload.ownedGlobs) ? JSON.stringify(payload.ownedGlobs) : null,
+        swarmMemberName,
+        swarmModel,
+        swarmState,
+        swarmOriginCoordId,
+        swarmLastSeq,
+        swarmHandledSeq,
+        swarmLastMessage,
+        execBackend,
+        nextWorkingSince,
+        ts,
+        id
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO threads (
+          thread_id, title, description, role, ui_bucket, server_status,
+          conversation_id, model, workspace_mode, repo_id, branch_name,
+          worktree_path, worktrees_json, owned_globs_json, swarm_member_name, swarm_model,
+          swarm_state, swarm_origin_coordinator_id, swarm_last_seq, swarm_handled_seq, swarm_last_message,
+          execution_backend, created_at, updated_at, working_since
+        ) VALUES (?, ?, ?, ?, 'working', 'working', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        String(payload.title || "Worker Thread"),
+        String(payload.description || ""),
+        role,
+        payload.conversationId || null,
+        model,
+        wsMode,
+        resolvedRepoId,
+        resolvedBranchName || `project/${id}`,
+        validatedWorktreePath,
+        mergedWorktreesJson,
+        JSON.stringify(Array.isArray(payload.ownedGlobs) ? payload.ownedGlobs : []),
+        swarmMemberName,
+        swarmModel,
+        swarmState,
+        swarmOriginCoordId,
+        swarmLastSeq,
+        swarmHandledSeq,
+        swarmLastMessage,
+        execBackend,
+        ts,
+        ts,
+        rehomedSwarm?.working_since || ts
+      );
+    }
+
+    if (rehomedSwarm) {
+      db.prepare("UPDATE hub_dispatches SET thread_id = ? WHERE thread_id = ?").run(id, rehomedSwarm.thread_id);
+      db.prepare("UPDATE pull_requests SET thread_id = ? WHERE thread_id = ?").run(id, rehomedSwarm.thread_id);
+      db.prepare("UPDATE library_items SET producer_thread_id = ? WHERE producer_thread_id = ?").run(id, rehomedSwarm.thread_id);
+      db.prepare("UPDATE scheduled_routines SET last_thread_id = ? WHERE last_thread_id = ?").run(id, rehomedSwarm.thread_id);
+      db.prepare("DELETE FROM threads WHERE thread_id = ?").run(rehomedSwarm.thread_id);
+    }
+  });
+
+  if (prevBoundConvToClear) {
+    removeConversationBinding(prevBoundConvToClear);
   }
   if (payload.conversationId) {
     syncConversationBinding(payload.conversationId, {
-      workspacePath: path.resolve(workspacePath),
+      workspacePath: resolveRealPathWithAncestor(workspacePath),
       role: "worker",
       threadId: id,
       projectId: cfg?.projectId || null
@@ -4702,7 +4882,7 @@ function rebalanceLibraryIndexing(workspacePath, { syncEmbeddings = false, force
   return { mode, totalTokens, threshold, activeModel };
 }
 
-function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relativePath, mimeType: providedMimeType, category = "input", sourceType = "upload", title, producerThreadId, allowLargeLocal = false, syncEmbeddings = false, overwriteExisting = false }) {
+function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relativePath, mimeType: providedMimeType, category = "input", sourceType = "upload", title, producerThreadId, allowLargeLocal = false, syncEmbeddings = false, overwriteExisting } = {}) {
   if (category !== "input" && category !== "output") {
     throw new Error(`Invalid category '${category}'. Must be 'input' or 'output'.`);
   }
@@ -4711,11 +4891,15 @@ function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relat
   const destDir = path.join(pDir, "library", subDir);
   fs.mkdirSync(destDir, { recursive: true });
   const realDestDir = resolveRealPathWithAncestor(destDir);
+  const realWs = resolveRealPathWithAncestor(workspacePath);
 
   let rawBuf;
   let initialRel;
   let inPlaceSource = false;
   let absSrc = null;
+  let originSourcePath = null;
+  let isWorkspaceSource = false;
+  let isBrainArtifactSource = false;
   const isBufferPayload = content !== undefined && content !== null;
   const explicitRel = relativePath !== undefined && relativePath !== null && String(relativePath).trim() !== ""
     ? String(relativePath)
@@ -4739,14 +4923,17 @@ function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relat
     }
     if (!fs.existsSync(absSrc)) throw new Error(`Source file not found: ${absSrc}`);
     const realSrc = resolveRealPathWithAncestor(absSrc);
+    originSourcePath = realSrc;
+    isWorkspaceSource = isPathInsideDir(realSrc, realWs, { allowEqual: false });
+    const brainRoot = resolveRealPathWithAncestor(path.join(getAppDataDir(), "brain"));
+    isBrainArtifactSource = isPathInsideDir(realSrc, brainRoot, { allowEqual: false });
     if (explicitRel !== null) {
       initialRel = sanitizeLibraryRelativePath(explicitRel);
     } else if (isPathInsideDir(realSrc, realDestDir, { allowEqual: false })) {
       inPlaceSource = true;
       initialRel = sanitizeLibraryRelativePath(path.relative(realDestDir, realSrc).split(path.sep).join("/"));
     } else {
-      const realWs = resolveRealPathWithAncestor(workspacePath);
-      if (isPathInsideDir(realSrc, realWs, { allowEqual: false })) {
+      if (isWorkspaceSource) {
         const wsRel = path.relative(realWs, realSrc).split(path.sep).join("/");
         initialRel = sanitizeLibraryRelativePath(wsRel);
       } else {
@@ -4811,7 +4998,63 @@ function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relat
     inPlaceSource = true;
   }
 
-  if (!inPlaceSource && !overwriteExisting) {
+  // If re-importing an external source file that was previously disambiguated under the same category, bind back to its existing row
+  if (
+    !inPlaceSource &&
+    originSourcePath &&
+    explicitRel === null &&
+    overwriteExisting !== false &&
+    !(existing && existing.origin_source_path && sameWorkspacePath(existing.origin_source_path, originSourcePath))
+  ) {
+    const byOrigin = db
+      .prepare("SELECT * FROM library_items WHERE category = ? AND origin_source_path IS NOT NULL ORDER BY updated_at DESC")
+      .all(category)
+      .find((r) => sameWorkspacePath(r.origin_source_path, originSourcePath));
+    if (byOrigin && byOrigin.rel_path.startsWith(`library/${subDir}/`)) {
+      const boundRel = byOrigin.rel_path.slice(`library/${subDir}/`.length);
+      if (boundRel) {
+        targetRel = boundRel;
+        destAbs = resolveSafeDest(targetRel);
+        relPath = byOrigin.rel_path;
+        existing = byOrigin;
+      }
+    }
+  }
+
+  const destIsDirectory = () => {
+    try {
+      return fs.existsSync(destAbs) && fs.lstatSync(destAbs).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
+  let shouldOverwriteInPlace = false;
+  if (!inPlaceSource && !hasParentFileConflict(destAbs) && !destIsDirectory()) {
+    if (overwriteExisting === true) {
+      shouldOverwriteInPlace = true;
+    } else if (overwriteExisting === undefined && originSourcePath) {
+      if (existing && existing.origin_source_path && sameWorkspacePath(existing.origin_source_path, originSourcePath)) {
+        shouldOverwriteInPlace = true;
+      } else if (isWorkspaceSource && (!existing || !existing.origin_source_path)) {
+        shouldOverwriteInPlace = true;
+      } else if (isBrainArtifactSource) {
+        const brainRoot = resolveRealPathWithAncestor(path.join(getAppDataDir(), "brain"));
+        if (
+          !existing ||
+          !existing.origin_source_path ||
+          isPathInsideDir(existing.origin_source_path, brainRoot, { allowEqual: false }) ||
+          isPathInsideDir(existing.origin_source_path, realDestDir, { allowEqual: false }) ||
+          existing.source_type === "thread_artifact" ||
+          existing.source_type === "coordinator_artifact"
+        ) {
+          shouldOverwriteInPlace = true;
+        }
+      }
+    }
+  }
+
+  if (!inPlaceSource && !shouldOverwriteInPlace) {
     const shortHash = digest.slice(0, 8);
     if (hasParentFileConflict(destAbs)) {
       const allParts = initialRel.split("/");
@@ -4937,47 +5180,75 @@ function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relat
 
   if (extractedText !== null) {
     writeTextAtomic(getExtractedTextPath(workspacePath, itemId), extractedText);
+  } else if (existing && existing.sha256 !== digest) {
+    try {
+      const oldExtPath = getExtractedTextPath(workspacePath, itemId);
+      if (fs.existsSync(oldExtPath)) fs.unlinkSync(oldExtPath);
+    } catch {}
   }
 
-  // If updated content hash differs, clear stale chunks
-  if (existing && existing.sha256 !== digest) {
-    const oldChunks = db.prepare("SELECT chunk_id FROM library_chunks WHERE item_id = ?").all(itemId);
-    for (const oc of oldChunks) {
-      db.prepare("DELETE FROM library_chunks_fts WHERE chunk_id = ?").run(oc.chunk_id);
+  db.exec("BEGIN");
+  try {
+    // If updated content hash differs, clear stale chunks and FTS entries before re-indexing
+    if (existing && existing.sha256 !== digest) {
+      db.prepare("DELETE FROM library_chunks_fts WHERE item_id = ?").run(itemId);
+      const oldChunks = db.prepare("SELECT chunk_id FROM library_chunks WHERE item_id = ?").all(itemId);
+      for (const oc of oldChunks) {
+        db.prepare("DELETE FROM library_chunks_fts WHERE chunk_id = ?").run(oc.chunk_id);
+      }
+      db.prepare("DELETE FROM library_chunks WHERE item_id = ?").run(itemId);
     }
-    db.prepare("DELETE FROM library_chunks WHERE item_id = ?").run(itemId);
-  }
 
-  db.prepare(`
-    INSERT INTO library_items (
-      item_id, category, source_type, producer_thread_id, title, rel_path,
-      mime_type, byte_size, page_count, pdf_mode, token_count, sha256, index_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-    ON CONFLICT(rel_path) DO UPDATE SET
-      title = excluded.title,
-      byte_size = excluded.byte_size,
-      page_count = excluded.page_count,
-      pdf_mode = excluded.pdf_mode,
-      token_count = excluded.token_count,
-      sha256 = excluded.sha256,
-      producer_thread_id = COALESCE(excluded.producer_thread_id, library_items.producer_thread_id),
-      updated_at = excluded.updated_at
-  `).run(
-    itemId,
-    category,
-    sourceType,
-    producerThreadId || null,
-    title || targetRel,
-    relPath,
-    mimeType,
-    rawBuf.length,
-    pageCount,
-    pdfMode,
-    tokenCount,
-    digest,
-    ts,
-    ts
-  );
+    const effectiveOriginSourcePath =
+      !shouldOverwriteInPlace && !inPlaceSource && existing?.origin_source_path
+        ? existing.origin_source_path
+        : originSourcePath;
+    const preferExcludedOrigin = shouldOverwriteInPlace || inPlaceSource ? 1 : 0;
+
+    db.prepare(`
+      INSERT INTO library_items (
+        item_id, category, source_type, producer_thread_id, title, rel_path, origin_source_path,
+        mime_type, byte_size, page_count, pdf_mode, token_count, sha256, index_status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+      ON CONFLICT(rel_path) DO UPDATE SET
+        source_type = excluded.source_type,
+        origin_source_path = CASE
+          WHEN ? = 1 THEN COALESCE(excluded.origin_source_path, library_items.origin_source_path)
+          ELSE COALESCE(library_items.origin_source_path, excluded.origin_source_path)
+        END,
+        title = excluded.title,
+        mime_type = excluded.mime_type,
+        byte_size = excluded.byte_size,
+        page_count = excluded.page_count,
+        pdf_mode = excluded.pdf_mode,
+        token_count = excluded.token_count,
+        sha256 = excluded.sha256,
+        index_status = CASE WHEN library_items.sha256 != excluded.sha256 THEN 'pending' ELSE library_items.index_status END,
+        producer_thread_id = COALESCE(excluded.producer_thread_id, library_items.producer_thread_id),
+        updated_at = excluded.updated_at
+    `).run(
+      itemId,
+      category,
+      sourceType,
+      producerThreadId || null,
+      title || targetRel,
+      relPath,
+      effectiveOriginSourcePath,
+      mimeType,
+      rawBuf.length,
+      pageCount,
+      pdfMode,
+      tokenCount,
+      digest,
+      ts,
+      ts,
+      preferExcludedOrigin
+    );
+    db.exec("COMMIT");
+  } catch (err) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw err;
+  }
 
   const indexState = rebalanceLibraryIndexing(workspacePath, { syncEmbeddings });
   return {
@@ -6963,44 +7234,202 @@ function computeSwarmCapability(workspacePath, { swarmState = null, cfg = null, 
   };
 }
 
-function buildFullWorkspaceSnapshot(workspacePath) {
+const COMPACT_MCP_RESOLVED_THREAD_CAP = 5;
+const COMPACT_MCP_ACTIVE_TELEMETRY_CAP = 3;
+const COMPACT_MCP_WRAPUP_MAX_CHARS = 600;
+const COMPACT_MCP_THREAD_DESC_MAX_CHARS = 240;
+
+function buildFullWorkspaceSnapshot(workspacePath, opts = {}) {
+  const compactMcp = Boolean(opts && opts.compactMcp);
   const reg = loadRegistry();
   const ws = resolveActiveWorkspace(workspacePath);
   if (!ws || !hasProjectInitialized(ws)) {
+    const allProjs = listProjects({ includeArchived: true }).projects;
     return {
       initialized: false,
-      projects: listProjects({ includeArchived: true }).projects,
+      projects: compactMcp
+        ? allProjs.map((p) => ({
+            projectId: p.projectId,
+            name: p.name,
+            workspacePath: p.workspacePath,
+            status: p.status,
+            starred: Boolean(p.starred),
+            isActive: Boolean(p.isActive),
+            coordinatorConversationId: p.coordinatorConversationId || null
+          }))
+        : allProjs,
       activeProjectId: reg.activeProjectId
     };
   }
   reconcileExpiredDispatches(ws);
   const syncRes = swarmSync.syncSwarmIntoProjectDb(ws);
-  const enrichedProjects = listProjects({ includeArchived: true }).projects;
+  const fullProjects = listProjects({ includeArchived: true }).projects;
   const cfg = loadProjectConfig(ws);
+  const enrichedProjects = compactMcp
+    ? fullProjects
+        .filter((p) => p.projectId === cfg?.projectId || p.isActive)
+        .concat(fullProjects.filter((p) => p.projectId !== cfg?.projectId && !p.isActive))
+        .slice(0, 5)
+        .map((p) => ({
+          projectId: p.projectId,
+          name: p.name,
+          status: p.status,
+          isActive: Boolean(p.isActive),
+          ...(p.coordinatorConversationId ? { coordinatorConversationId: p.coordinatorConversationId } : {})
+        }))
+    : fullProjects;
+  const compactCfg =
+    compactMcp && cfg
+      ? {
+          ...cfg,
+          goal:
+            typeof cfg.goal === "string" && cfg.goal.length > 1200
+              ? `${cfg.goal.slice(0, 1200)}… [truncated]`
+              : cfg.goal,
+          instructions:
+            typeof cfg.instructions === "string" && cfg.instructions.length > 1200
+              ? `${cfg.instructions.slice(0, 1200)}… [truncated in compact overview]`
+              : cfg.instructions
+        }
+      : cfg;
   const db = openProjectDb(ws);
   const { indexPath, topicsDir } = getMemoryPaths(ws);
   const memoryIndex = fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8") : "";
   const topicFiles = fs.existsSync(topicsDir)
-    ? fs.readdirSync(topicsDir).filter((f) => f.endsWith(".md")).sort().map((f) => ({
-        slug: f.replace(/\.md$/, ""),
-        filename: f,
-        content: fs.readFileSync(path.join(topicsDir, f), "utf8")
-      }))
+    ? fs
+        .readdirSync(topicsDir)
+        .filter((f) => f.endsWith(".md"))
+        .sort()
+        .map((f) => {
+          const slug = f.replace(/\.md$/, "");
+          const fullPath = path.join(topicsDir, f);
+          const raw = fs.readFileSync(fullPath, "utf8");
+          if (!compactMcp) {
+            return {
+              slug,
+              filename: f,
+              content: raw
+            };
+          }
+          let byteSize = Buffer.byteLength(raw, "utf8");
+          let mtimeIso = null;
+          try {
+            const st = fs.statSync(fullPath);
+            byteSize = st.size;
+            mtimeIso = new Date(st.mtimeMs).toISOString();
+          } catch {}
+          const titleMatch = raw.match(/^#\s+(.+)$/m);
+          const summaryMatch = raw.match(/^>\s*Summary:\s*(.+)$/m);
+          const updatedMatch = raw.match(/^>\s*Updated-(?:By-Thread:\s*\S+\s+at|At:)\s*(.+)$/m);
+          const fallbackSummary =
+            raw
+              .split(/\r?\n/)
+              .find((l) => l.trim() && !l.startsWith("#") && !l.startsWith(">"))
+              ?.trim() || "";
+          return {
+            slug,
+            filename: f,
+            title: titleMatch ? titleMatch[1].trim() : slug,
+            summary: (summaryMatch ? summaryMatch[1].trim() : fallbackSummary).slice(0, 200),
+            byteSize,
+            updatedAt: updatedMatch ? updatedMatch[1].trim() : mtimeIso
+          };
+        })
     : [];
 
-  const threads = db.prepare("SELECT * FROM threads ORDER BY updated_at DESC").all().map((t) => {
-    let worktrees = {};
-    try {
-      const parsedWt = JSON.parse(t.worktrees_json || "{}");
-      if (isPlainObject(parsedWt)) worktrees = parsedWt;
-    } catch {}
-    return {
-      ...t,
-      owned_globs: JSON.parse(t.owned_globs_json || "[]"),
-      live_telemetry: JSON.parse(t.live_telemetry_json || "[]"),
-      worktrees
-    };
-  });
+  const rawThreads = db.prepare("SELECT * FROM threads ORDER BY updated_at DESC").all();
+  const resolvedThreadCount = rawThreads.reduce((acc, t) => acc + (t.ui_bucket === "resolved" ? 1 : 0), 0);
+  let threads;
+  if (!compactMcp) {
+    threads = rawThreads.map((t) => {
+      let worktrees = {};
+      try {
+        const parsedWt = JSON.parse(t.worktrees_json || "{}");
+        if (isPlainObject(parsedWt)) worktrees = parsedWt;
+      } catch {}
+      return {
+        ...t,
+        owned_globs: JSON.parse(t.owned_globs_json || "[]"),
+        live_telemetry: JSON.parse(t.live_telemetry_json || "[]"),
+        worktrees
+      };
+    });
+  } else {
+    threads = [];
+    let resolvedIncluded = 0;
+    for (const t of rawThreads) {
+      let ownedGlobs = [];
+      try { ownedGlobs = JSON.parse(t.owned_globs_json || "[]"); } catch {}
+      if (t.ui_bucket === "resolved") {
+        if (resolvedIncluded >= COMPACT_MCP_RESOLVED_THREAD_CAP) continue;
+        resolvedIncluded++;
+        threads.push({
+          thread_id: t.thread_id,
+          title: t.title,
+          role: t.role,
+          ui_bucket: t.ui_bucket,
+          server_status: t.server_status,
+          ...(t.conversation_id ? { conversation_id: t.conversation_id } : {}),
+          ...(t.swarm_member_name ? { swarm_member_name: t.swarm_member_name } : {}),
+          execution_backend: t.execution_backend,
+          ...(ownedGlobs.length > 0 ? { owned_globs: ownedGlobs } : {}),
+          ...(t.last_summary ? { last_summary: String(t.last_summary).slice(0, 160) } : {}),
+          ...(t.pr_number ? { pr_number: t.pr_number, pr_url: t.pr_url, branch_name: t.branch_name } : {}),
+          resolved_at: t.resolved_at,
+          updated_at: t.updated_at
+        });
+      } else {
+        let worktrees = {};
+        try {
+          const parsedWt = JSON.parse(t.worktrees_json || "{}");
+          if (isPlainObject(parsedWt)) worktrees = parsedWt;
+        } catch {}
+        let parsedTelemetry = [];
+        try { parsedTelemetry = JSON.parse(t.live_telemetry_json || "[]"); } catch {}
+        const compactThread = {
+          thread_id: t.thread_id,
+          title: t.title,
+          ...(t.description
+            ? {
+                description:
+                  String(t.description).length > COMPACT_MCP_THREAD_DESC_MAX_CHARS
+                    ? `${String(t.description).slice(0, COMPACT_MCP_THREAD_DESC_MAX_CHARS)}…`
+                    : t.description
+              }
+            : {}),
+          role: t.role,
+          ui_bucket: t.ui_bucket,
+          server_status: t.server_status,
+          conversation_id: t.conversation_id || null,
+          model: t.model,
+          workspace_mode: t.workspace_mode,
+          ...(t.repo_id ? { repo_id: t.repo_id } : {}),
+          ...(t.branch_name ? { branch_name: t.branch_name } : {}),
+          ...(t.worktree_path ? { worktree_path: t.worktree_path } : {}),
+          ...(Object.keys(worktrees).length > 0 ? { worktrees } : {}),
+          owned_globs: ownedGlobs,
+          ...(t.blocking_question ? { blocking_question: t.blocking_question, blocking_is_error: t.blocking_is_error } : {}),
+          ...(t.last_summary ? { last_summary: String(t.last_summary).slice(0, 240) } : {}),
+          ...(t.swarm_member_name
+            ? {
+                swarm_member_name: t.swarm_member_name,
+                swarm_model: t.swarm_model,
+                swarm_state: t.swarm_state,
+                swarm_last_seq: t.swarm_last_seq,
+                swarm_handled_seq: t.swarm_handled_seq,
+                ...(t.swarm_last_message ? { swarm_last_message: String(t.swarm_last_message).slice(0, 200) } : {})
+              }
+            : {}),
+          ...(t.active_dispatch_id ? { active_dispatch_id: t.active_dispatch_id } : {}),
+          execution_backend: t.execution_backend,
+          live_telemetry: parsedTelemetry.slice(-COMPACT_MCP_ACTIVE_TELEMETRY_CAP),
+          telemetryCount: parsedTelemetry.length,
+          updated_at: t.updated_at
+        };
+        threads.push(compactThread);
+      }
+    }
+  }
   const dayStart = new Date();
   dayStart.setHours(0, 0, 0, 0);
   const todaySpawnCount = Number(
@@ -7025,22 +7454,40 @@ function buildFullWorkspaceSnapshot(workspacePath) {
     .all();
   const swarmRaw = syncRes?.swarm || swarmSync.readActiveSwarmState(ws);
   const wrapPath = path.join(getProjectDir(ws), "state", "wrapup_checkpoint.md");
+  const rawWrapup = fs.existsSync(wrapPath) ? fs.readFileSync(wrapPath, "utf8") : null;
+  const wrapupCheckpoint =
+    compactMcp && rawWrapup && rawWrapup.length > COMPACT_MCP_WRAPUP_MAX_CHARS
+      ? `${rawWrapup.slice(0, COMPACT_MCP_WRAPUP_MAX_CHARS)}\n… [truncated in compact overview; read ${wrapPath} for full checkpoint]`
+      : rawWrapup;
   const swarmCap = computeSwarmCapability(ws, { swarmState: swarmRaw, cfg, dbConn: db });
   const pendingDispatches = activeDispatches.filter((d) => d.status === "pending");
 
   return {
     initialized: true,
+    ...(compactMcp ? { compactProjection: true, registeredProjectCount: fullProjects.length } : {}),
     workspacePath: ws,
     projects: enrichedProjects,
     activeProjectId: cfg.projectId,
-    config: cfg,
+    config: compactCfg,
     threads,
+    resolvedThreadCount,
+    ...(compactMcp ? { resolvedThreadsTruncated: resolvedThreadCount > COMPACT_MCP_RESOLVED_THREAD_CAP } : {}),
     todaySpawnCount,
     completedCoordinators,
     repositories,
     pullRequests,
     library: {
-      items: libraryItems,
+      items: compactMcp
+        ? libraryItems.map((it) => ({
+            item_id: it.item_id,
+            category: it.category,
+            source_type: it.source_type,
+            title: it.title,
+            rel_path: it.rel_path,
+            token_count: it.token_count,
+            index_status: it.index_status
+          }))
+        : libraryItems,
       totalTokens: totalLibraryTokens,
       threshold: cfg.memory.autoPinLibraryTokenThreshold,
       mode: totalLibraryTokens < cfg.memory.autoPinLibraryTokenThreshold ? "pinned" : "contextual_rag",
@@ -7049,10 +7496,14 @@ function buildFullWorkspaceSnapshot(workspacePath) {
       totalChunkCount
     },
     memory: {
-      indexContent: memoryIndex,
+      indexContent:
+        compactMcp && memoryIndex.length > 2000
+          ? `${memoryIndex.slice(0, 2000)}\n… [truncated in compact overview; read .agy-project/memory/MEMORY.md for full index]`
+          : memoryIndex,
       lineCount: memoryIndex ? memoryIndex.split(/\r?\n/).length : 0,
       charCount: memoryIndex.length,
       topics: topicFiles,
+      ...(compactMcp ? { topicBodiesOmitted: true } : {}),
       accountMemoryPath: getAccountMemoryPath()
     },
     routines,
@@ -7069,7 +7520,16 @@ function buildFullWorkspaceSnapshot(workspacePath) {
       pendingDispatches
     },
     dispatches: activeDispatches,
-    wrapupCheckpoint: fs.existsSync(wrapPath) ? fs.readFileSync(wrapPath, "utf8") : null
+    wrapupCheckpoint,
+    ...(compactMcp && rawWrapup
+      ? {
+          wrapupCheckpointMeta: {
+            path: wrapPath,
+            byteSize: Buffer.byteLength(rawWrapup, "utf8"),
+            truncated: rawWrapup.length > COMPACT_MCP_WRAPUP_MAX_CHARS
+          }
+        }
+      : {})
   };
 }
 
@@ -7088,6 +7548,9 @@ module.exports = {
   CANONICAL_DISPATCH_MARKER_RE,
   formatDispatchMarker,
   parseDispatchMarker,
+  extractExplicitBriefThreadIds,
+  parseExplicitBriefThreadId,
+  findPlanThreadIdForMember,
   normalizeRole,
   isMutatingRole,
   inferSwarmRole,
@@ -7120,6 +7583,9 @@ module.exports = {
   hasRegistryBoundMapOnDisk,
   syncConversationBinding,
   removeConversationBinding,
+  resolveRealPathWithAncestor,
+  pathsEqual,
+  sameWorkspacePath,
   isPathInsideDir,
   isBlockedSensitiveSourcePath,
   listProjects,

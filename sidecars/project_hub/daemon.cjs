@@ -909,7 +909,7 @@ function broadcastSnapshot(workspacePath, { skipVersionBump = false } = {}) {
   if (!skipVersionBump) bumpStateVersion();
   if (sseClients.size === 0) return;
   try {
-    const targetWs = workspacePath ? path.resolve(workspacePath) : null;
+    const targetWs = workspacePath ? db.resolveRealPathWithAncestor(workspacePath) : null;
     const frameByKey = new Map();
     const getFrameForWs = (wsPath) => {
       const key = wsPath || "__default__";
@@ -932,7 +932,7 @@ function broadcastSnapshot(workspacePath, { skipVersionBump = false } = {}) {
         // Unpinned clients follow the active project (same semantics as GET /api/state)
         frame = getFrameForWs(undefined);
       } else {
-        if (targetWs && clientWs !== targetWs) continue;
+        if (targetWs && !db.sameWorkspacePath(clientWs, targetWs)) continue;
         frame = getFrameForWs(clientWs);
       }
       try {
@@ -945,10 +945,12 @@ function broadcastSnapshot(workspacePath, { skipVersionBump = false } = {}) {
 }
 
 function cancelHeadlessTasksForWorkspace(workspacePath) {
-  const absWs = path.resolve(workspacePath);
+  const absWs = db.resolveRealPathWithAncestor(workspacePath);
   let cancelled = 0;
   for (const [key, proc] of activeHeadlessProcs.entries()) {
-    if (key.startsWith(`${absWs}::`)) {
+    const sepIdx = key.lastIndexOf("::");
+    const keyWs = sepIdx > 0 ? key.slice(0, sepIdx) : "";
+    if (keyWs && db.sameWorkspacePath(keyWs, absWs)) {
       cancelledHeadlessProcs.add(proc);
       try {
         proc.kill("SIGTERM");
@@ -961,7 +963,7 @@ function cancelHeadlessTasksForWorkspace(workspacePath) {
 }
 
 function cancelSingleHeadlessTask(workspacePath, threadId) {
-  const key = `${path.resolve(workspacePath)}::${threadId}`;
+  const key = `${db.resolveRealPathWithAncestor(workspacePath)}::${threadId}`;
   const proc = activeHeadlessProcs.get(key);
   if (!proc) return false;
   cancelledHeadlessProcs.add(proc);
@@ -973,7 +975,7 @@ function cancelSingleHeadlessTask(workspacePath, threadId) {
 }
 
 function spawnHeadlessSdkWorker(workspacePath, { threadId, mode = "readonly", cwd, prompt }) {
-  const absWs = path.resolve(workspacePath);
+  const absWs = db.resolveRealPathWithAncestor(workspacePath);
   const key = `${absWs}::${threadId}`;
   if (activeHeadlessProcs.has(key)) return { started: false, reason: "already_running" };
 
@@ -1639,7 +1641,7 @@ const server = http.createServer(async (req, res) => {
       });
       const sseClient = {
         res,
-        workspacePath: sseWs ? path.resolve(sseWs) : null,
+        workspacePath: sseWs ? db.resolveRealPathWithAncestor(sseWs) : null,
         keepAlive: null
       };
       const onDisconnect = () => {

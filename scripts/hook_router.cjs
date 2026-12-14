@@ -117,12 +117,57 @@ function globToRegExp(globPattern) {
   return new RegExp(`${regexStr}$`);
 }
 
+function resolveRealPathWithAncestor(targetPath, depth = 0) {
+  const abs = path.resolve(String(targetPath || ""));
+  if (depth > 16) {
+    return path.join(path.parse(abs).root, ".agy-symlink-loop-blocked", path.basename(abs) || "target");
+  }
+  try {
+    return fs.realpathSync.native(abs);
+  } catch {
+    const tail = [];
+    let curr = abs;
+    while (curr && curr !== path.dirname(curr)) {
+      try {
+        if (fs.lstatSync(curr).isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(curr);
+          const realParent = resolveRealPathWithAncestor(path.dirname(curr), depth + 1);
+          const resolvedLink = path.isAbsolute(linkTarget)
+            ? linkTarget
+            : path.resolve(realParent, linkTarget);
+          return resolveRealPathWithAncestor(path.join(resolvedLink, ...tail), depth + 1);
+        }
+      } catch {}
+      const parent = path.dirname(curr);
+      tail.unshift(path.basename(curr));
+      curr = parent;
+      try {
+        const realBase = fs.realpathSync.native(curr);
+        return path.join(realBase, ...tail);
+      } catch {}
+    }
+    return abs;
+  }
+}
+
 function matchesOwnedGlobs(absTargetPath, workspacePath, ownedGlobs = []) {
   if (!Array.isArray(ownedGlobs) || ownedGlobs.length === 0) return true;
-  const resolvedTarget = path.isAbsolute(absTargetPath)
-    ? path.resolve(absTargetPath)
-    : path.resolve(workspacePath, absTargetPath);
-  const rel = path.relative(path.resolve(workspacePath), resolvedTarget).split(path.sep).join("/");
+  const realWs = resolveRealPathWithAncestor(workspacePath);
+  const rawTarget = path.isAbsolute(absTargetPath)
+    ? absTargetPath
+    : path.resolve(realWs, absTargetPath);
+  const realTarget = resolveRealPathWithAncestor(rawTarget);
+  let rel;
+  if (process.platform === "darwin" || process.platform === "win32") {
+    const wsLower = realWs.toLowerCase();
+    const targetLower = realTarget.toLowerCase();
+    if (targetLower === wsLower) return false;
+    const wsPrefix = wsLower.endsWith(path.sep) ? wsLower : `${wsLower}${path.sep}`;
+    if (!targetLower.startsWith(wsPrefix)) return false;
+    rel = realTarget.slice(wsPrefix.length).split(path.sep).join("/");
+  } else {
+    rel = path.relative(realWs, realTarget).split(path.sep).join("/");
+  }
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
 
   for (const glob of ownedGlobs) {
@@ -149,7 +194,13 @@ function matchesOwnedGlobs(absTargetPath, workspacePath, ownedGlobs = []) {
 
 function isInsideDir(targetPath, parentDir) {
   if (!targetPath || !parentDir) return false;
-  const rel = path.relative(path.resolve(parentDir), path.resolve(targetPath));
+  let realTarget = resolveRealPathWithAncestor(targetPath);
+  let realParent = resolveRealPathWithAncestor(parentDir);
+  if (process.platform === "darwin" || process.platform === "win32") {
+    realTarget = realTarget.toLowerCase();
+    realParent = realParent.toLowerCase();
+  }
+  const rel = path.relative(realParent, realTarget);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
@@ -1380,12 +1431,15 @@ function main() {
               }
 
               let primaryBriefMarkerConsumed = false;
+              let primaryExplicitThreadConsumed = false;
+              const argsBriefExplicitIds = db.extractExplicitBriefThreadIds(args.brief || "");
               const ts = db.nowIso();
 
               if (matchedMembers.length > 0) {
                 for (const [mName, mObj] of matchedMembers) {
                   let marker = null;
                   let briefSeq = 0;
+                  let memberBriefText = "";
                   const startMentionRe = new RegExp(`^\\s*@${escapeRegExp(mName)}(?=\\s|$)`, "i");
                   for (let i = boardTail.msgs.length - 1; i >= 0; i--) {
                     const bm = boardTail.msgs[i];
@@ -1396,6 +1450,7 @@ function main() {
                       startMentionRe.test(String(bm.text || ""))
                     ) {
                       briefSeq = Number(bm.seq) || 0;
+                      memberBriefText = String(bm.text || "");
                       const mParsed = db.parseDispatchMarker(bm.text);
                       if (mParsed) {
                         marker = mParsed;
@@ -1408,6 +1463,19 @@ function main() {
                     primaryBriefMarkerConsumed = true;
                   }
 
+                  const explicitHintIds = [];
+                  const pushHint = (id) => {
+                    if (id && !explicitHintIds.includes(id)) explicitHintIds.push(id);
+                  };
+                  if (!marker) {
+                    for (const id of db.extractExplicitBriefThreadIds(memberBriefText)) pushHint(id);
+                    if (!isMultiSpawn || !primaryExplicitThreadConsumed) {
+                      for (const id of argsBriefExplicitIds) pushHint(id);
+                    }
+                    const planThreadId = db.findPlanThreadIdForMember(swarmDir, mName, workspacePath);
+                    if (planThreadId) pushHint(planThreadId);
+                  }
+
                   const boundThreadId = db.runImmediateTx(sql, () => {
                     let targetRow = null;
                     if (marker?.threadId) {
@@ -1417,6 +1485,28 @@ function main() {
                         (!byMarker.conversation_id || !mObj.conversation_id || byMarker.conversation_id === mObj.conversation_id)
                       ) {
                         targetRow = byMarker;
+                      }
+                    }
+                    if (!targetRow && explicitHintIds.length > 0) {
+                      for (const hintId of explicitHintIds) {
+                        const byHint = sql.prepare("SELECT * FROM threads WHERE thread_id = ?").get(hintId);
+                        if (!byHint) continue;
+                        const sameConv = Boolean(
+                          byHint.conversation_id &&
+                            mObj.conversation_id &&
+                            byHint.conversation_id === mObj.conversation_id
+                        );
+                        const unownedConv = !byHint.conversation_id && byHint.ui_bucket !== "resolved";
+                        const compatibleMember =
+                          !byHint.swarm_member_name ||
+                          byHint.swarm_member_name.toLowerCase() === String(mName).toLowerCase();
+                        if ((unownedConv || sameConv) && compatibleMember) {
+                          targetRow = byHint;
+                          if (argsBriefExplicitIds.includes(hintId)) {
+                            primaryExplicitThreadConsumed = true;
+                          }
+                          break;
+                        }
                       }
                     }
                     if (!targetRow && coordId) {
@@ -1468,13 +1558,19 @@ function main() {
                       if (!convOwner || convOwner.thread_id === targetRow.thread_id) {
                         safeConvId = mObj.conversation_id;
                       } else if (/^swarm-[a-f0-9]{8}$/i.test(String(convOwner.thread_id || ""))) {
-                        // Transient ad-hoc swarm-* row was auto-bound ahead of Hub dispatch matching; re-home cleanly
+                        // Transient ad-hoc swarm-* row was auto-bound ahead of Hub dispatch / planned t-* matching; re-home cleanly
+                        sql.prepare("UPDATE threads SET conversation_id = NULL WHERE thread_id = ?").run(convOwner.thread_id);
+                        sql.prepare("UPDATE hub_dispatches SET thread_id = ? WHERE thread_id = ?").run(targetRow.thread_id, convOwner.thread_id);
+                        sql.prepare("UPDATE pull_requests SET thread_id = ? WHERE thread_id = ?").run(targetRow.thread_id, convOwner.thread_id);
+                        sql.prepare("UPDATE library_items SET producer_thread_id = ? WHERE producer_thread_id = ?").run(targetRow.thread_id, convOwner.thread_id);
+                        sql.prepare("UPDATE scheduled_routines SET last_thread_id = ? WHERE last_thread_id = ?").run(targetRow.thread_id, convOwner.thread_id);
                         sql.prepare("DELETE FROM threads WHERE thread_id = ?").run(convOwner.thread_id);
                         safeConvId = mObj.conversation_id;
                       }
                     }
 
                     const handledFloor = briefSeq > 0 ? briefSeq : Number(boardTail.head || 0);
+                    const actualSwarmWsMode = mObj.workspace_mode || mObj.workspace || args.workspace || "inherit";
                     sql.prepare(`
                       UPDATE threads SET
                         conversation_id = ?,
@@ -1483,6 +1579,7 @@ function main() {
                         swarm_state = 'working',
                         swarm_origin_coordinator_id = ?,
                         execution_backend = 'swarm',
+                        workspace_mode = CASE WHEN workspace_mode = 'worktree' AND worktree_path IS NOT NULL THEN 'worktree' ELSE ? END,
                         ui_bucket = CASE WHEN ui_bucket IN ('resolved', 'paused', 'landing') THEN ui_bucket ELSE 'working' END,
                         server_status = CASE WHEN ui_bucket IN ('resolved', 'paused', 'landing') THEN server_status ELSE 'working' END,
                         blocking_question = CASE WHEN ui_bucket IN ('resolved', 'paused', 'landing') THEN blocking_question ELSE NULL END,
@@ -1496,6 +1593,7 @@ function main() {
                       mName,
                       mObj.model || (args.model && args.model !== "inherit" ? args.model : null),
                       coordId || null,
+                      actualSwarmWsMode,
                       ts,
                       handledFloor,
                       ts,
@@ -1830,10 +1928,98 @@ function main() {
             sourcePath: writtenPath,
             category: "output",
             sourceType: role === "coordinator" ? "coordinator_artifact" : "thread_artifact",
-            producerThreadId: thread ? thread.thread_id : null
+            producerThreadId: thread ? thread.thread_id : null,
+            overwriteExisting: true
           });
         } catch {}
       }
+    }
+
+    // Suppress same-turn PreInvocation self-echo of [PROJECT MEMORY UPDATED] / [PROJECT INSTRUCTIONS UPDATED]
+    // for the acting conversation while preserving cross-conversation update notifications
+    if (!input.error && conversationId) {
+      try {
+        const isLazyMcpWrapper = toolName === "call_mcp_tool" || toolName === "mcp_tool";
+        let isAllowedMcpServer = true;
+        let effectiveToolName = toolName;
+        let innerArgs = null;
+
+        if (isLazyMcpWrapper) {
+          const rawServerName = String(args.ServerName ?? args.serverName ?? args.server_name ?? "").trim();
+          if (rawServerName && !/agy[-_]projects/i.test(rawServerName)) {
+            isAllowedMcpServer = false;
+          }
+          effectiveToolName = String(args.ToolName ?? args.toolName ?? args.tool_name ?? args.name ?? "");
+          const rawInner = args.Arguments ?? args.arguments;
+          if (rawInner && typeof rawInner === "object" && !Array.isArray(rawInner)) {
+            innerArgs = rawInner;
+          } else if (typeof rawInner === "string" && rawInner.trim()) {
+            try {
+              const parsedInner = JSON.parse(rawInner);
+              if (parsedInner && typeof parsedInner === "object" && !Array.isArray(parsedInner)) {
+                innerArgs = parsedInner;
+              }
+            } catch {}
+          }
+        } else if (/^mcp_/i.test(toolName) && !/^mcp_agy[-_]projects/i.test(toolName)) {
+          isAllowedMcpServer = false;
+        } else if (toolName.includes(":") && !/agy[-_]projects/i.test(toolName.split(":")[0])) {
+          isAllowedMcpServer = false;
+        }
+
+        const rawTargetWs = innerArgs?.workspacePath ?? args.workspacePath;
+        const argWs =
+          rawTargetWs !== undefined && rawTargetWs !== null ? String(rawTargetWs).trim() : "";
+        const rawTargetPid = innerArgs?.projectId ?? args.projectId;
+        const argPid =
+          rawTargetPid !== undefined && rawTargetPid !== null ? String(rawTargetPid).trim() : "";
+        const targetsThisWorkspace =
+          (!argWs || db.sameWorkspacePath(argWs, workspacePath)) &&
+          (!argPid || Boolean(cfg?.projectId && String(cfg.projectId).trim() === argPid));
+
+        const isMemTool =
+          isAllowedMcpServer &&
+          /(?:^|[:_-])(?:upsert_memory|delete_memory|delete_memory_topic|save_memory_index|consolidate_memories)$/i.test(
+            effectiveToolName
+          );
+        const isSettingsTool =
+          isAllowedMcpServer && /(?:^|[:_-])update_project_settings$/i.test(effectiveToolName);
+        let mutatedMemoryFile = false;
+        let mutatedConfigFile = false;
+        if (toolName === "write_file" || toolName === "edit_file") {
+          const mutatedPath = args.Path || args.TargetFile || "";
+          if (mutatedPath) {
+            const pDir = db.getProjectDir(workspacePath);
+            mutatedMemoryFile = isInsideDir(mutatedPath, path.join(pDir, "memory"));
+            mutatedConfigFile =
+              db.sameWorkspacePath(mutatedPath, path.join(pDir, "config.json")) ||
+              Boolean(cfg?.memory?.useAccountMemory && db.sameWorkspacePath(mutatedPath, db.getAccountMemoryPath()));
+          }
+        }
+        const didMutateMemory = (targetsThisWorkspace && isMemTool) || mutatedMemoryFile;
+        const didMutateConfig = (targetsThisWorkspace && isSettingsTool) || mutatedConfigFile;
+        if (didMutateMemory || didMutateConfig) {
+          const existingHookState = sql
+            .prepare("SELECT * FROM session_hook_state WHERE conversation_id = ?")
+            .get(conversationId);
+          if (existingHookState) {
+            const ts = db.nowIso();
+            if (didMutateMemory) {
+              const freshMemHash = getMemoryHash(workspacePath);
+              sql
+                .prepare("UPDATE session_hook_state SET last_memory_hash = ?, updated_at = ? WHERE conversation_id = ?")
+                .run(freshMemHash, ts, conversationId);
+            }
+            if (didMutateConfig) {
+              const freshCfg = db.loadProjectConfig(workspacePath);
+              const freshCfgHash = db.getConfigContextHash(freshCfg);
+              sql
+                .prepare("UPDATE session_hook_state SET last_config_hash = ?, updated_at = ? WHERE conversation_id = ?")
+                .run(freshCfgHash, ts, conversationId);
+            }
+          }
+        }
+      } catch {}
     }
     return sendJson({});
   }

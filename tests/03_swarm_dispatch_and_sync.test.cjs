@@ -297,4 +297,256 @@ test("Swarm dispatch lifecycle, nonce verification, untrusted context, and swarm
     assert.ok(allThreadTasks.includes("impl-keep"));
     assert.equal(allThreadTasks.includes("explorer-drop"), false);
   });
+
+  await t.test("P1-1: swarm_sync binds explicit brief thread IDs and plan.json tasks to unowned t-* rows, and registerThread transactionally re-homes transient swarm-* rows", () => {
+    const wsP11 = env.makeWorkspace("swarm-p11-match");
+    const coordP11 = "0e57aabc-1111-4222-8333-444444444444";
+    db.createProject({
+      name: "P1-1 Swarm Match",
+      workspacePath: wsP11,
+      coordinatorConversationId: coordP11
+    });
+
+    const sql = db.openProjectDb(wsP11);
+    const proposed = db.proposeThreads(wsP11, [
+      {
+        threadId: "t-224f6f2b",
+        title: "Update README school metrics",
+        description: "Refresh school metrics table",
+        role: "implementer",
+        ownedGlobs: ["README.md", "docs/**"]
+      },
+      {
+        threadId: "t-b8fc6810",
+        title: "Draft Grand Fir sublease",
+        description: "Sublease packet",
+        role: "implementer",
+        ownedGlobs: ["sublease/*", "README.md"]
+      },
+      {
+        threadId: "t-usage-audit",
+        title: "Audit plugin usage logs",
+        description: "Read-only usage audit",
+        role: "verifier",
+        ownedGlobs: []
+      }
+    ]);
+    assert.equal(proposed.length, 3);
+
+    const swarmDir = path.join(env.appData, "brain", coordP11, ".system_generated", "swarm");
+    fs.mkdirSync(swarmDir, { recursive: true });
+    const convReadme = "dd04d7bb-1111-4111-8111-111111111111";
+    const convSublease = "dd04d7bb-2222-4222-8222-222222222222";
+    const convAuditor = "dd04d7bb-3333-4333-8333-333333333333";
+
+    fs.writeFileSync(
+      path.join(swarmDir, "members.json"),
+      JSON.stringify({
+        title: "P1-1 Swarm",
+        members: {
+          coordinator: { role: "coordinator", conversation_id: coordP11, state: "working" },
+          "impl-update-readme": { role: "worker", conversation_id: convReadme, model: "gemini-4-carbon-medium", state: "working" },
+          "grand-fir-sublease": { role: "worker", conversation_id: convSublease, model: "gemini-4-carbon-medium", state: "working" },
+          "usage-auditor": { role: "worker", conversation_id: convAuditor, model: "claude-opus-5-5-medium", state: "working" }
+        }
+      })
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, "plan.json"),
+      JSON.stringify({
+        goal: "Execute P1-1 tasks",
+        threads: [{ id: "t-usage-audit", label: "Audit", tasks: ["usage-auditor"] }]
+      })
+    );
+    const boardLines = [
+      JSON.stringify({
+        seq: 1,
+        agent: "coordinator",
+        kind: "brief",
+        text: "@impl-update-readme You own `Thread ID`: `t-224f6f2b`. Update README metrics."
+      }),
+      JSON.stringify({
+        seq: 2,
+        agent: "coordinator",
+        kind: "brief",
+        text: "@grand-fir-sublease Execute assignment (t-b8fc6810, implementer) for sublease docs."
+      }),
+      JSON.stringify({
+        seq: 3,
+        agent: "coordinator",
+        kind: "brief",
+        text: "@usage-auditor Perform read-only usage audit across all projects."
+      })
+    ];
+    fs.writeFileSync(path.join(swarmDir, "board.jsonl"), `${boardLines.join("\n")}\n`, "utf8");
+    db.clearSwarmCaches();
+
+    const syncRes = db.syncSwarmIntoProjectDb(wsP11);
+    assert.equal(syncRes.synced, true);
+    assert.ok(syncRes.changes > 0);
+
+    // Zero duplicate swarm-* rows should be minted
+    const swarmDupes = sql.prepare("SELECT thread_id FROM threads WHERE thread_id LIKE 'swarm-%'").all();
+    assert.equal(swarmDupes.length, 0, `Expected zero swarm-* duplicate rows, got ${JSON.stringify(swarmDupes)}`);
+
+    const rowReadme = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-224f6f2b'").get();
+    assert.equal(rowReadme.conversation_id, convReadme);
+    assert.equal(rowReadme.swarm_member_name, "impl-update-readme");
+    assert.equal(rowReadme.ui_bucket, "working");
+    assert.equal(rowReadme.workspace_mode, "inherit", "swarm_sync must set workspace_mode='inherit' so ownedGlobs enforces");
+    assert.equal(rowReadme.title, "Update README school metrics");
+    assert.equal(rowReadme.role, "implementer");
+    assert.deepEqual(JSON.parse(rowReadme.owned_globs_json), ["README.md", "docs/**"]);
+
+    const rowSublease = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-b8fc6810'").get();
+    assert.equal(rowSublease.conversation_id, convSublease);
+    assert.equal(rowSublease.swarm_member_name, "grand-fir-sublease");
+    assert.equal(rowSublease.ui_bucket, "working");
+    assert.equal(rowSublease.workspace_mode, "inherit");
+    assert.deepEqual(JSON.parse(rowSublease.owned_globs_json), ["sublease/*", "README.md"]);
+
+    const rowAudit = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-usage-audit'").get();
+    assert.equal(rowAudit.conversation_id, convAuditor);
+    assert.equal(rowAudit.swarm_member_name, "usage-auditor");
+    assert.equal(rowAudit.role, "verifier");
+    assert.equal(rowAudit.ui_bucket, "working");
+    assert.equal(rowAudit.workspace_mode, "inherit");
+
+    // Idle poll emits zero SQLite writes
+    const idleSync = db.syncSwarmIntoProjectDb(wsP11);
+    assert.equal(idleSync.synced, true);
+    assert.equal(idleSync.changes, 0, "Idle swarm_sync poll must emit zero writes");
+
+    // 1b. swarm_sync refuses to steal a plan.json-listed t-* row that is ALREADY owned by another live worker
+    const convIntruder = "dd04d7bb-4444-4444-8444-444444444444";
+    fs.writeFileSync(
+      path.join(swarmDir, "members.json"),
+      JSON.stringify({
+        title: "P1-1 Swarm",
+        members: {
+          coordinator: { role: "coordinator", conversation_id: coordP11, state: "working" },
+          "impl-update-readme": { role: "worker", conversation_id: convReadme, model: "gemini-4-carbon-medium", state: "working" },
+          "grand-fir-sublease": { role: "worker", conversation_id: convSublease, model: "gemini-4-carbon-medium", state: "working" },
+          "usage-auditor": { role: "worker", conversation_id: convAuditor, model: "claude-opus-5-5-medium", state: "working" },
+          "intruder-worker": { role: "worker", conversation_id: convIntruder, model: "gemini-4-carbon-medium", state: "working" }
+        }
+      })
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, "plan.json"),
+      JSON.stringify({
+        goal: "Conflicting plan",
+        // Maps intruder-worker to t-224f6f2b which is ALREADY owned by impl-update-readme (convReadme)!
+        threads: [{ id: "t-224f6f2b", tasks: ["intruder-worker"] }]
+      })
+    );
+    db.clearSwarmCaches();
+    db.syncSwarmIntoProjectDb(wsP11);
+
+    const afterIntruderReadme = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-224f6f2b'").get();
+    assert.equal(afterIntruderReadme.conversation_id, convReadme, "Owned t-* row must never be stolen by another worker");
+    assert.equal(afterIntruderReadme.swarm_member_name, "impl-update-readme");
+    const intruderAdHoc = sql.prepare("SELECT * FROM threads WHERE conversation_id = ?").get(convIntruder);
+    assert.ok(intruderAdHoc && intruderAdHoc.thread_id.startsWith("swarm-"), "Intruder falls back to its own ad-hoc swarm-* row");
+
+    // 2. Transactional re-home in registerThread when a transient swarm-[a-f0-9]{8} row already holds conversation_id
+    const wsRace = env.makeWorkspace("swarm-p11-rehome");
+    const coordRace = "52d945d4-1111-4222-8333-555555555555";
+    db.createProject({
+      name: "P1-1 Rehome Race",
+      workspacePath: wsRace,
+      coordinatorConversationId: coordRace
+    });
+    // Set maxConcurrentThreads = 1 so transient working swarm-* row already fills the quota slot
+    db.updateProjectSettings(wsRace, { maxConcurrentThreads: 1 });
+    db.proposeThreads(wsRace, [
+      {
+        threadId: "t-planned99",
+        title: "Planned Globs Worker",
+        description: "Must keep globs and verifier role",
+        role: "verifier",
+        ownedGlobs: ["reports/**"]
+      }
+    ]);
+
+    const sqlRace = db.openProjectDb(wsRace);
+    const racedConv = "conv-raced-transient-1";
+    const ts = db.nowIso();
+    sqlRace
+      .prepare(`
+        INSERT INTO threads (
+          thread_id, title, description, role, ui_bucket, server_status,
+          conversation_id, model, workspace_mode, owned_globs_json,
+          swarm_member_name, swarm_model, swarm_state, swarm_origin_coordinator_id,
+          swarm_last_seq, swarm_handled_seq, swarm_last_message, execution_backend,
+          created_at, updated_at, working_since
+        ) VALUES (
+          'swarm-7b9dd0e1', 'Swarm: raced-worker', 'Transient ad-hoc', 'implementer', 'working', 'working',
+          ?, 'inherit', 'inherit', '[]',
+          'raced-worker', 'gemini-4-carbon-medium', 'working', ?,
+          12, 11, '@coordinator investigating', 'swarm',
+          ?, ?, ?
+        )
+      `)
+      .run(racedConv, coordRace, ts, ts, ts);
+    // Attach FK child rows (hub_dispatches + library_items) referencing transient swarm-7b9dd0e1 to verify FK repointing
+    const fkDisp = db.createHubDispatch(wsRace, {
+      threadId: "swarm-7b9dd0e1",
+      action: "steer",
+      targetMemberName: "raced-worker",
+      payload: { prompt: "follow up" },
+      reservedSlots: 0
+    });
+    const fkLib = db.ingestLibraryItem(wsRace, {
+      category: "output",
+      sourceType: "thread_artifact",
+      filename: "raced-note.md",
+      content: "# Raced deliverable\n",
+      producerThreadId: "swarm-7b9dd0e1",
+      syncEmbeddings: false
+    });
+    db.syncConversationBinding(racedConv, {
+      workspacePath: wsRace,
+      role: "worker",
+      threadId: "swarm-7b9dd0e1",
+      projectId: db.loadProjectConfig(wsRace).projectId
+    });
+
+    const rehomed = db.registerThread(wsRace, {
+      threadId: "t-planned99",
+      conversationId: racedConv
+    });
+    assert.equal(rehomed.thread_id, "t-planned99");
+    assert.equal(rehomed.conversation_id, racedConv);
+    assert.equal(rehomed.workspace_mode, "inherit", "registerThread re-home must preserve rehomedSwarm workspace_mode='inherit'");
+    assert.equal(rehomed.title, "Planned Globs Worker");
+    assert.equal(rehomed.role, "verifier");
+    assert.deepEqual(JSON.parse(rehomed.owned_globs_json), ["reports/**"]);
+    assert.equal(rehomed.swarm_member_name, "raced-worker");
+    assert.equal(rehomed.swarm_model, "gemini-4-carbon-medium");
+    assert.equal(rehomed.swarm_state, "working");
+    assert.equal(rehomed.swarm_origin_coordinator_id, coordRace);
+    assert.equal(rehomed.swarm_last_seq, 12);
+    assert.equal(rehomed.swarm_handled_seq, 11);
+    assert.equal(rehomed.swarm_last_message, "@coordinator investigating");
+    assert.equal(rehomed.execution_backend, "swarm");
+    assert.equal(
+      sqlRace.prepare("SELECT thread_id FROM hub_dispatches WHERE dispatch_id = ?").get(fkDisp.dispatchId)?.thread_id,
+      "t-planned99",
+      "FK child hub_dispatches row must be repointed to t-planned99"
+    );
+    assert.equal(
+      sqlRace.prepare("SELECT producer_thread_id FROM library_items WHERE item_id = ?").get(fkLib.item.item_id)?.producer_thread_id,
+      "t-planned99",
+      "FK child library_items row must be repointed to t-planned99"
+    );
+    assert.equal(
+      sqlRace.prepare("SELECT * FROM threads WHERE thread_id = 'swarm-7b9dd0e1'").get(),
+      undefined,
+      "Transient swarm-7b9dd0e1 row must be deleted"
+    );
+    const sessionBind = db.resolveSessionBinding(racedConv, []);
+    assert.equal(sessionBind.bound, true);
+    assert.equal(sessionBind.thread.thread_id, "t-planned99");
+  });
 });

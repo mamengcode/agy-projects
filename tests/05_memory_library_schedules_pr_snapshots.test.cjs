@@ -1404,4 +1404,139 @@ console.log(JSON.stringify({ ok: true }));
       false
     );
   });
+
+  await t.test("P1-3: library_items origin_source_path migration, update-in-place re-ingestion with stale FTS5/chunk purge, and distinct external basename disambiguation", () => {
+    const wsP13 = env.makeWorkspace("ws-p13-library");
+    db.createProject({ name: "P1-3 Library Update", workspacePath: wsP13 });
+    // Force Contextual RAG chunking + FTS5 indexing even for small files by lowering autoPinLibraryTokenThreshold to 500 floor
+    db.updateProjectSettings(wsP13, { memory: { autoPinLibraryTokenThreshold: 500 } });
+
+    const sql = db.openProjectDb(wsP13);
+    const cols = sql.prepare("PRAGMA table_info(library_items)").all().map((c) => c.name);
+    assert.ok(cols.includes("origin_source_path"), "library_items must include migrated origin_source_path column");
+
+    // 1. Workspace file ingested and then modified & re-ingested -> updates in place and purges old FTS5/chunks
+    const dataDir = path.join(wsP13, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    const schoolsFile = path.join(dataDir, "schools-data.json");
+    const pad = " Detailed elementary school performance profile and parent survey metrics.".repeat(45);
+    fs.writeFileSync(
+      schoolsFile,
+      JSON.stringify({ school: "Cumberland", uniqueMarker: "zephyrOldMetricAlpha", notes: pad }, null, 2),
+      "utf8"
+    );
+
+    const firstIngest = db.ingestLibraryItem(wsP13, {
+      category: "input",
+      sourceType: "local_file",
+      sourcePath: schoolsFile,
+      syncEmbeddings: false
+    });
+    assert.equal(firstIngest.item.rel_path, "library/inputs/data/schools-data.json");
+    assert.equal(firstIngest.item.origin_source_path, db.resolveRealPathWithAncestor(schoolsFile));
+    assert.equal(firstIngest.libraryState.mode, "rag");
+    assert.ok(
+      db.searchProjectLibrary(wsP13, { query: "zephyrOldMetricAlpha" }).results.length >= 1,
+      "Initial FTS5 search should match zephyrOldMetricAlpha"
+    );
+
+    // Modify file on disk and re-ingest WITHOUT passing overwriteExisting
+    fs.writeFileSync(
+      schoolsFile,
+      JSON.stringify({ school: "Cumberland", uniqueMarker: "quasarNewMetricBeta", notes: pad }, null, 2),
+      "utf8"
+    );
+    const secondIngest = db.ingestLibraryItem(wsP13, {
+      category: "input",
+      sourceType: "local_file",
+      sourcePath: schoolsFile,
+      syncEmbeddings: false
+    });
+    assert.equal(secondIngest.item.item_id, firstIngest.item.item_id, "item_id must be preserved on update-in-place");
+    assert.equal(secondIngest.item.rel_path, "library/inputs/data/schools-data.json", "rel_path must not gain hash suffix");
+    assert.notEqual(secondIngest.item.sha256, firstIngest.item.sha256);
+
+    const allWsItems = sql.prepare("SELECT * FROM library_items WHERE category = 'input'").all();
+    assert.equal(allWsItems.length, 1, "Must not leave duplicate hash-suffixed library_items");
+    assert.equal(
+      db.searchProjectLibrary(wsP13, { query: "zephyrOldMetricAlpha" }).results.length,
+      0,
+      "Stale FTS5 chunks from old version must be purged"
+    );
+    assert.ok(
+      db.searchProjectLibrary(wsP13, { query: "quasarNewMetricBeta" }).results.length >= 1,
+      "Updated FTS5 chunks must be indexed immediately"
+    );
+
+    // 2. Genuinely distinct external paths sharing a basename MUST still disambiguate, while re-importing either updates its own row!
+    const extDirA = path.join(env.tmpRoot, "external-dir-a");
+    const extDirB = path.join(env.tmpRoot, "external-dir-b");
+    fs.mkdirSync(extDirA, { recursive: true });
+    fs.mkdirSync(extDirB, { recursive: true });
+    const extFileA = path.join(extDirA, "shared-spec.md");
+    const extFileB = path.join(extDirB, "shared-spec.md");
+    fs.writeFileSync(extFileA, "# External A\nSpec from vendor A." + pad, "utf8");
+    fs.writeFileSync(extFileB, "# External B\nSpec from vendor B." + pad, "utf8");
+
+    const extIngestA = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: extFileA, syncEmbeddings: false });
+    const extIngestB1 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: extFileB, syncEmbeddings: false });
+    assert.equal(extIngestA.item.rel_path, "library/inputs/shared-spec.md");
+    assert.notEqual(extIngestB1.item.rel_path, extIngestA.item.rel_path, "Distinct external paths sharing basename must disambiguate");
+    assert.match(extIngestB1.item.rel_path, /^library\/inputs\/shared-spec-[0-9a-f]{8}\.md$/);
+
+    // Modify extFileB and re-import -> updates extIngestB1 in place (does NOT create a 3rd shared-spec-* copy!)
+    fs.writeFileSync(extFileB, "# External B v2\nUpdated spec from vendor B." + pad, "utf8");
+    const extIngestB2 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: extFileB, syncEmbeddings: false });
+    assert.equal(extIngestB2.item.item_id, extIngestB1.item.item_id);
+    assert.equal(extIngestB2.item.rel_path, extIngestB1.item.rel_path);
+
+    // 3. Brain artifacts sharing filename update in place across revisions / conversations
+    const brainA = path.join(env.appData, "brain", "conv-art-1", "walkthrough.md");
+    const brainB = path.join(env.appData, "brain", "conv-art-2", "walkthrough.md");
+    fs.mkdirSync(path.dirname(brainA), { recursive: true });
+    fs.mkdirSync(path.dirname(brainB), { recursive: true });
+    fs.writeFileSync(brainA, "# Walkthrough\nDraft 1" + pad, "utf8");
+    fs.writeFileSync(brainB, "# Walkthrough\nDraft 2" + pad, "utf8");
+
+    const bOut1 = db.ingestLibraryItem(wsP13, {
+      category: "output",
+      sourceType: "thread_artifact",
+      sourcePath: brainA,
+      syncEmbeddings: false
+    });
+    const bOut2 = db.ingestLibraryItem(wsP13, {
+      category: "output",
+      sourceType: "coordinator_artifact",
+      sourcePath: brainB,
+      syncEmbeddings: false
+    });
+    assert.equal(bOut1.item.rel_path, "library/outputs/walkthrough.md");
+    assert.equal(bOut2.item.item_id, bOut1.item.item_id);
+    assert.equal(bOut2.item.rel_path, "library/outputs/walkthrough.md");
+
+    // 4. Distinct external files with identical content: dedup preserves original origin_source_path so later edits to file A still update in place
+    const identDirA = path.join(env.tmpRoot, "ident-ext-a");
+    const identDirB = path.join(env.tmpRoot, "ident-ext-b");
+    fs.mkdirSync(identDirA, { recursive: true });
+    fs.mkdirSync(identDirB, { recursive: true });
+    const identFileA = path.join(identDirA, "notes.md");
+    const identFileB = path.join(identDirB, "notes.md");
+    fs.writeFileSync(identFileA, "# Identical Notes\nShared v1 text." + pad, "utf8");
+    fs.writeFileSync(identFileB, "# Identical Notes\nShared v1 text." + pad, "utf8");
+
+    const idA1 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: identFileA, syncEmbeddings: false });
+    const idB1 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: identFileB, syncEmbeddings: false });
+    assert.equal(idA1.item.rel_path, "library/inputs/notes.md");
+    assert.equal(idB1.item.item_id, idA1.item.item_id, "Identical bytes deduplicate to existing row");
+    assert.equal(
+      idB1.item.origin_source_path,
+      db.resolveRealPathWithAncestor(identFileA),
+      "Dedup of distinct external file must preserve first file's origin_source_path"
+    );
+
+    fs.writeFileSync(identFileA, "# Identical Notes\nUpdated v2 text from A." + pad, "utf8");
+    const idA2 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: identFileA, syncEmbeddings: false });
+    assert.equal(idA2.item.item_id, idA1.item.item_id, "Editing original external file A still updates library/inputs/notes.md in place");
+    assert.equal(idA2.item.rel_path, "library/inputs/notes.md");
+  });
 });

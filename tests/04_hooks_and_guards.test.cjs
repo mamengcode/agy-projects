@@ -720,4 +720,419 @@ test("Hook router guards (AT-01..AT-05, SessionStart, PreInvocation, PreToolUse,
     });
     assert.equal(allowOutputsWrite.decision, "allow");
   });
+
+  await t.test("P1-1, P1-3, P1-4, & P2-2: PostToolUse swarm add planned t-* binding, case-insensitive glob/sandbox guards, brain artifact update-in-place, and self-echo suppression", () => {
+    // 1. Verify hooks.json PostToolUse matcher covers bare and MCP-prefixed memory/settings tools
+    const hooksCfg = JSON.parse(fs.readFileSync(path.join(env.REPO_ROOT, "hooks.json"), "utf8"));
+    const postMatcher = hooksCfg["agy-projects-lifecycle"].PostToolUse[0].matcher;
+    const postRe = new RegExp(`^(?:${postMatcher})$`);
+    for (const toolCandidate of [
+      "upsert_memory",
+      "delete_memory",
+      "update_project_settings",
+      "mcp_agy-projects_upsert_memory",
+      "mcp_agy-projects_delete_memory",
+      "mcp_agy-projects_update_project_settings",
+      "mcp_agy_projects_mcp_upsert_memory",
+      "mcp_agy_projects_mcp_delete_memory",
+      "mcp_agy_projects_mcp_update_project_settings",
+      "call_mcp_tool",
+      "mcp_tool"
+    ]) {
+      assert.equal(postRe.test(toolCandidate), true, `PostToolUse matcher failed to match ${toolCandidate}`);
+    }
+
+    // 2. Setup mixed-case workspace for P1-1 + P1-4 + P1-3 + P2-2
+    const rawMixedWs = env.makeWorkspace("CodeDir/BatchOneHookProj");
+    const canonWs = fs.realpathSync.native(rawMixedWs);
+    const altCaseWs =
+      process.platform === "darwin" || process.platform === "win32"
+        ? path.join(path.dirname(path.dirname(canonWs)), "codedir", "batchonehookproj")
+        : canonWs;
+
+    const coordB1 = "44444444-1111-4111-8111-444444444444";
+    db.createProject({
+      name: "Batch 1 Hook Proj",
+      workspacePath: canonWs,
+      coordinatorConversationId: coordB1
+    });
+    db.updateProjectSettings(canonWs, { environment: { sandboxMode: "enabled" } });
+
+    // Propose t-sublease1 with ownedGlobs and t-plan2 matched via plan.json
+    db.proposeThreads(canonWs, [
+      {
+        threadId: "t-sublease1",
+        title: "Sublease Owned Globs",
+        description: "Edit only sublease/* and README.md",
+        role: "implementer",
+        ownedGlobs: ["sublease/*", "README.md"]
+      },
+      {
+        threadId: "t-plan2",
+        title: "Plan Mapped Verifier",
+        description: "Verify via plan.json",
+        role: "verifier",
+        ownedGlobs: []
+      }
+    ]);
+
+    const swarmDir = path.join(env.appData, "brain", coordB1, ".system_generated", "swarm");
+    fs.mkdirSync(swarmDir, { recursive: true });
+    const workerConv1 = "55555555-1111-4111-8111-555555555555";
+    const workerConv2 = "66666666-1111-4111-8111-666666666666";
+    fs.writeFileSync(
+      path.join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          "grand-fir-sublease": { role: "worker", conversation_id: workerConv1, model: "gemini-4-carbon-medium", state: "working" },
+          "dev-verifier": { role: "worker", conversation_id: workerConv2, model: "claude-opus-5-5-medium", state: "working" }
+        }
+      })
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, "plan.json"),
+      JSON.stringify({
+        goal: "Verify plan fallback",
+        threads: [{ id: "t-plan2", tasks: ["dev-verifier"] }]
+      })
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, "board.jsonl"),
+      [
+        JSON.stringify({
+          seq: 1,
+          agent: "coordinator",
+          kind: "brief",
+          text: "@grand-fir-sublease Handle sublease packet `(t-sublease1)`."
+        }),
+        JSON.stringify({
+          seq: 2,
+          agent: "coordinator",
+          kind: "brief",
+          text: "@dev-verifier Audit changes against requirements."
+        })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    // P1-1: Coordinator PostToolUse swarm add binds directly to t-sublease1 and t-plan2 (no swarm-* dupes, owned_globs preserved)
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordB1,
+      workspacePaths: [canonWs],
+      toolCall: {
+        name: "swarm",
+        args: { action: "add", name: "grand-fir-sublease", brief: "Handle sublease packet `(t-sublease1)`." }
+      }
+    });
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordB1,
+      workspacePaths: [canonWs],
+      toolCall: {
+        name: "swarm",
+        args: { action: "add", name: "dev-verifier", brief: "Audit changes against requirements." }
+      }
+    });
+
+    const sql = db.openProjectDb(canonWs);
+    assert.equal(sql.prepare("SELECT COUNT(*) AS cnt FROM threads WHERE thread_id LIKE 'swarm-%'").get().cnt, 0);
+    const tSub = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-sublease1'").get();
+    const tPlan = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-plan2'").get();
+    assert.equal(tSub.conversation_id, workerConv1);
+    assert.deepEqual(JSON.parse(tSub.owned_globs_json), ["sublease/*", "README.md"]);
+    assert.equal(tPlan.conversation_id, workerConv2);
+    assert.equal(tPlan.role, "verifier");
+
+    // P1-4: Simulate legacy lowercase workspacePath in registry while tool arguments use canonical casing (and vice versa)
+    db.updateRegistry((reg) => {
+      const p = reg.projects.find((x) => x.projectId === db.loadProjectConfig(canonWs).projectId);
+      if (p) p.workspacePath = altCaseWs;
+      if (reg.boundConversations[workerConv1]) reg.boundConversations[workerConv1].workspacePath = altCaseWs;
+    });
+
+    const allowOwnedReadme = env.callHook({
+      hookEventName: "PreToolUse",
+      conversationId: workerConv1,
+      workspacePaths: [altCaseWs],
+      toolCall: {
+        name: "edit_file",
+        args: { Path: path.join(canonWs, "README.md"), Target: "a", Replacement: "b" }
+      }
+    });
+    assert.equal(allowOwnedReadme.decision, "allow", `Expected allow for case-preserving README.md glob, got ${JSON.stringify(allowOwnedReadme)}`);
+
+    const allowOwnedNewSublease = env.callHook({
+      hookEventName: "PreToolUse",
+      conversationId: workerConv1,
+      workspacePaths: [canonWs],
+      toolCall: {
+        name: "write_file",
+        args: { Path: path.join(altCaseWs, "sublease", "DraftLease.md"), Content: "# Lease" }
+      }
+    });
+    assert.equal(allowOwnedNewSublease.decision, "allow");
+
+    const denyUnownedFile = env.callHook({
+      hookEventName: "PreToolUse",
+      conversationId: workerConv1,
+      workspacePaths: [altCaseWs],
+      toolCall: {
+        name: "edit_file",
+        args: { Path: path.join(canonWs, "src", "unowned.js"), Target: "a", Replacement: "b" }
+      }
+    });
+    assert.equal(denyUnownedFile.decision, "deny");
+    assert.match(denyUnownedFile.reason, /File Ownership|ownedGlobs/i);
+
+    // P1-4 dangling symlink sandbox escape inside owned glob directory ('sublease/escape -> /outside/nonexistent') MUST be denied!
+    fs.mkdirSync(path.join(canonWs, "sublease"), { recursive: true });
+    const danglingEscapeLink = path.join(canonWs, "sublease", "escape-out");
+    fs.symlinkSync(path.join(env.tmpRoot, "outside-hook-sandbox", "nonexistent"), danglingEscapeLink);
+    const denyDanglingEscape = env.callHook({
+      hookEventName: "PreToolUse",
+      conversationId: workerConv1,
+      workspacePaths: [canonWs],
+      toolCall: {
+        name: "write_file",
+        args: { Path: path.join(danglingEscapeLink, "pwn.md"), Content: "escaped" }
+      }
+    });
+    assert.equal(denyDanglingEscape.decision, "deny", "Dangling symlink outside workspace must be blocked by Project Sandbox Guard");
+    assert.match(denyDanglingEscape.reason, /Sandbox Guard/i);
+
+    const denyDirectDanglingFile = env.callHook({
+      hookEventName: "PreToolUse",
+      conversationId: workerConv1,
+      workspacePaths: [canonWs],
+      toolCall: {
+        name: "write_file",
+        args: { Path: danglingEscapeLink, Content: "escaped" }
+      }
+    });
+    assert.equal(denyDirectDanglingFile.decision, "deny");
+    assert.match(denyDirectDanglingFile.reason, /Sandbox Guard/i);
+
+    // P1-3: Brain artifact write_file followed by edit_file updates library/outputs/walkthrough.md in place
+    const workerArtDir = path.join(env.appData, "brain", workerConv1);
+    fs.mkdirSync(workerArtDir, { recursive: true });
+    const walkPath = path.join(workerArtDir, "walkthrough.md");
+    fs.writeFileSync(walkPath, "# Walkthrough\nVersion 1 output.\n", "utf8");
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: workerConv1,
+      workspacePaths: [canonWs],
+      artifactDirectoryPath: workerArtDir,
+      toolCall: { name: "write_file", args: { Path: walkPath, Content: "# Walkthrough\nVersion 1 output.\n" } }
+    });
+
+    fs.writeFileSync(walkPath, "# Walkthrough\nVersion 2 updated in place.\n", "utf8");
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: workerConv1,
+      workspacePaths: [canonWs],
+      artifactDirectoryPath: workerArtDir,
+      toolCall: { name: "edit_file", args: { Path: walkPath, Target: "Version 1", Replacement: "Version 2" } }
+    });
+
+    const walkRows = sql.prepare("SELECT * FROM library_items WHERE category = 'output'").all();
+    assert.equal(walkRows.length, 1, `Expected 1 output item updated in place, got ${JSON.stringify(walkRows)}`);
+    assert.equal(walkRows[0].rel_path, "library/outputs/walkthrough.md");
+    assert.match(
+      fs.readFileSync(path.join(canonWs, ".agy-project", "library", "outputs", "walkthrough.md"), "utf8"),
+      /Version 2 updated in place/
+    );
+
+    // P2-2: Same-turn self-echo suppression for acting conversation while cross-session notifications still fire
+    env.callHook({ hookEventName: "SessionStart", conversationId: coordB1, workspacePaths: [canonWs] });
+    env.callHook({ hookEventName: "SessionStart", conversationId: workerConv1, workspacePaths: [canonWs] });
+
+    // Coordinator mutates memory + settings via MCP tool calls
+    db.upsertMemoryTopic(canonWs, {
+      topicSlug: "self-echo-check",
+      title: "Self Echo Check",
+      markdownBody: "Coordinator wrote this topic.",
+      indexSummaryLine: "Coordinator topic"
+    });
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordB1,
+      workspacePaths: [canonWs],
+      toolCall: { name: "mcp_agy-projects_upsert_memory", args: { topicSlug: "self-echo-check" } }
+    });
+
+    db.updateProjectSettings(canonWs, { goal: "Updated goal without self-echo", instructions: "Updated standing instructions" });
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordB1,
+      workspacePaths: [canonWs],
+      toolCall: { name: "mcp_agy-projects_update_project_settings", args: { goal: "Updated goal without self-echo" } }
+    });
+
+    // Next step in acting Coordinator conversation: ZERO self-echo!
+    const coordPreInv = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordB1,
+      workspacePaths: [canonWs]
+    });
+    assert.equal(
+      JSON.stringify(coordPreInv).includes("[PROJECT MEMORY UPDATED]"),
+      false,
+      `Acting Coordinator must not self-echo [PROJECT MEMORY UPDATED]: ${JSON.stringify(coordPreInv)}`
+    );
+    assert.equal(
+      JSON.stringify(coordPreInv).includes("[PROJECT INSTRUCTIONS UPDATED]"),
+      false,
+      `Acting Coordinator must not self-echo [PROJECT INSTRUCTIONS UPDATED]: ${JSON.stringify(coordPreInv)}`
+    );
+
+    // Other bound conversation (workerConv1) MUST still receive both updates!
+    const workerPreInv = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: workerConv1,
+      workspacePaths: [canonWs]
+    });
+    const workerInjected = JSON.stringify(workerPreInv);
+    assert.ok(workerInjected.includes("[PROJECT MEMORY UPDATED]"), "Other conversation must still receive memory update");
+    assert.ok(workerInjected.includes("[PROJECT INSTRUCTIONS UPDATED]"), "Other conversation must still receive instructions update");
+
+    // Direct write_file to .agy-project/memory/MEMORY.md by Coordinator also refreshes hash without self-echo
+    const memIndexPath = db.getMemoryPaths(canonWs).indexPath;
+    fs.appendFileSync(memIndexPath, "\n- Direct edit note\n", "utf8");
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordB1,
+      workspacePaths: [canonWs],
+      toolCall: { name: "edit_file", args: { Path: memIndexPath } }
+    });
+    const coordAfterDirectEdit = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordB1,
+      workspacePaths: [canonWs]
+    });
+    assert.equal(JSON.stringify(coordAfterDirectEdit).includes("[PROJECT MEMORY UPDATED]"), false);
+    const workerAfterDirectEdit = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: workerConv1,
+      workspacePaths: [canonWs]
+    });
+    assert.equal(JSON.stringify(workerAfterDirectEdit).includes("[PROJECT MEMORY UPDATED]"), true);
+
+    // P2-2 lazy call_mcp_tool invocations (PascalCase ServerName/ToolName/Arguments as object AND JSON string + negative guards)
+    db.upsertMemoryTopic(canonWs, {
+      topicSlug: "lazy-mcp-obj",
+      title: "Lazy MCP Object",
+      markdownBody: "Written via call_mcp_tool object Arguments.",
+      indexSummaryLine: "Lazy object args"
+    });
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordB1,
+      workspacePaths: [canonWs],
+      toolCall: {
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "agy-projects_agy_projects_mcp",
+          ToolName: "upsert_memory",
+          Arguments: { workspacePath: canonWs, topicSlug: "lazy-mcp-obj" }
+        }
+      }
+    });
+
+    db.updateProjectSettings(canonWs, { goal: "Updated via lazy JSON string Arguments" });
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordB1,
+      workspacePaths: [canonWs],
+      toolCall: {
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "agy-projects_agy_projects_mcp",
+          ToolName: "update_project_settings",
+          Arguments: JSON.stringify({ workspacePath: canonWs, goal: "Updated via lazy JSON string Arguments" })
+        }
+      }
+    });
+
+    const coordAfterLazyMcp = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordB1,
+      workspacePaths: [canonWs]
+    });
+    assert.equal(
+      JSON.stringify(coordAfterLazyMcp).includes("[PROJECT MEMORY UPDATED]"),
+      false,
+      "call_mcp_tool object Arguments must suppress acting conversation memory self-echo"
+    );
+    assert.equal(
+      JSON.stringify(coordAfterLazyMcp).includes("[PROJECT INSTRUCTIONS UPDATED]"),
+      false,
+      "call_mcp_tool JSON-string Arguments must suppress acting conversation instructions self-echo"
+    );
+    const workerAfterLazyMcp = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: workerConv1,
+      workspacePaths: [canonWs]
+    });
+    assert.ok(JSON.stringify(workerAfterLazyMcp).includes("[PROJECT MEMORY UPDATED]"));
+    assert.ok(JSON.stringify(workerAfterLazyMcp).includes("[PROJECT INSTRUCTIONS UPDATED]"));
+
+    // Negative tests: foreign ServerName OR foreign workspacePath/projectId must NOT advance session_hook_state for canonWs
+    const otherWs = env.makeWorkspace("foreign-mcp-ws");
+    db.upsertMemoryTopic(canonWs, {
+      topicSlug: "concurrent-external-update",
+      title: "Concurrent External Update",
+      markdownBody: "Peer updated memory concurrently.",
+      indexSummaryLine: "Concurrent peer note"
+    });
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordB1,
+      workspacePaths: [canonWs],
+      toolCall: {
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "some-other-plugin_memory_mcp",
+          ToolName: "upsert_memory",
+          Arguments: { workspacePath: canonWs, topicSlug: "unrelated" }
+        }
+      }
+    });
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordB1,
+      workspacePaths: [canonWs],
+      toolCall: {
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "agy-projects_agy_projects_mcp",
+          ToolName: "upsert_memory",
+          Arguments: { workspacePath: otherWs, topicSlug: "other-proj" }
+        }
+      }
+    });
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordB1,
+      workspacePaths: [canonWs],
+      toolCall: {
+        name: "call_mcp_tool",
+        args: {
+          ServerName: "agy-projects_agy_projects_mcp",
+          ToolName: "upsert_memory",
+          Arguments: JSON.stringify({ projectId: "foreign-project-uuid-999", topicSlug: "other-proj" })
+        }
+      }
+    });
+    const coordStillReceivesConcurrent = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordB1,
+      workspacePaths: [canonWs]
+    });
+    assert.equal(
+      JSON.stringify(coordStillReceivesConcurrent).includes("[PROJECT MEMORY UPDATED]"),
+      true,
+      "Foreign ServerName / foreign workspacePath / foreign projectId must not suppress real concurrent updates on canonWs"
+    );
+  });
 });

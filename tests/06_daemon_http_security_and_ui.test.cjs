@@ -638,7 +638,7 @@ console.log(JSON.stringify({ ok: true, conversationId: convId, cwd: process.cwd(
     const wsSseB = env.makeWorkspace("daemon-sse-b");
     const createdB = db.createProject({ name: "SSE Proj B", workspacePath: wsSseB });
     const regSse = db.loadRegistry();
-    const projA = regSse.projects.find((p) => path.resolve(p.workspacePath) === path.resolve(wsSse));
+    const projA = regSse.projects.find((p) => db.sameWorkspacePath(p.workspacePath, wsSse));
     db.selectProject({ projectId: projA.projectId });
 
     const uFrames = [];
@@ -2024,6 +2024,153 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
       }
       await dSlow.stop();
       await envBind.cleanup();
+    }
+  });
+
+  await t.test("P1-2: submitRolloverCoordinator removes sidecar.agent.startConversation fallback and coordinator_launcher strips internal projectId from ANTIGRAVITY_PROJECT_ID", async () => {
+    const coordinatorLauncher = require("../server/coordinator_launcher.cjs");
+    const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
+
+    // 1. Static & VM behavioral checks on submitRolloverCoordinator in ui.js
+    const rollStart = uiJs.indexOf("async function submitRolloverCoordinator(");
+    const rollEnd = uiJs.indexOf('registerFormHandler("form-rollover"', rollStart);
+    assert.ok(rollStart > 0 && rollEnd > rollStart, "Could not locate submitRolloverCoordinator in ui.js");
+    const rollSrc = uiJs.slice(rollStart, rollEnd);
+    assert.equal(
+      rollSrc.includes("startConversation"),
+      false,
+      "submitRolloverCoordinator must never fall back to degraded sidecar.agent.startConversation"
+    );
+    assert.ok(rollSrc.includes('"/api/coordinator/ensure"'), "submitRolloverCoordinator must route through /api/coordinator/ensure");
+
+    const openCoordStart = uiJs.indexOf("async function openCoordinatorChat(");
+    const openCoordEnd = uiJs.indexOf("async function startSuggestedThreadFromUi(", openCoordStart);
+    assert.ok(openCoordStart > 0 && openCoordEnd > openCoordStart);
+    assert.equal(
+      uiJs.slice(openCoordStart, openCoordEnd).includes("startConversation"),
+      false,
+      "openCoordinatorChat must never invoke sidecar.agent.startConversation"
+    );
+
+    // Execute submitRolloverCoordinator in a VM sandbox where /api/coordinator/ensure rejects and startConversation spy exists
+    let startConvCalled = 0;
+    const apiCalls = [];
+    const rollSandbox = {
+      state: {
+        config: { projectId: "internal-pid-roll-1", name: "Quantile Regression", status: "active" },
+        workspacePath: "/tmp/quantile",
+        wrapupCheckpoint: "checkpoint"
+      },
+      HOST_CONVERSATION_ID: "host-conv-1",
+      lastCoordinatorAttempt: null,
+      resolveHostProjectIdInUi: async () => "",
+      window: {
+        sidecar: {
+          agent: {
+            startConversation: async () => {
+              startConvCalled++;
+              return { conversationId: "degraded-conv-id" };
+            }
+          }
+        }
+      },
+      api: async (ep, body) => {
+        apiCalls.push({ ep, body });
+        if (ep === "/api/coordinator/ensure") {
+          throw new Error("ConversationService temporarily unavailable");
+        }
+        return { ok: true };
+      }
+    };
+    vm.runInNewContext(
+      `${rollSrc}\nthis.submitRolloverCoordinator = submitRolloverCoordinator;\nthis.getAttempt = () => lastCoordinatorAttempt;`,
+      rollSandbox
+    );
+    const failedNextId = await rollSandbox.submitRolloverCoordinator({ summary: "Wrap turn", newConvId: "" });
+    assert.equal(failedNextId, "");
+    assert.equal(startConvCalled, 0, "window.sidecar.agent.startConversation must NOT be called when /api/coordinator/ensure fails");
+    assert.deepEqual(apiCalls.map((c) => c.ep), ["/api/projects/rollover", "/api/coordinator/ensure"]);
+    assert.equal(rollSandbox.getAttempt()?.status, "spawn_failed");
+    assert.match(rollSandbox.getAttempt()?.error || "", /ConversationService temporarily unavailable/);
+
+    // 2. coordinator_launcher.cjs: runAgentApi & ensureCoordinatorBound never pass internal agy-projects projectId as ANTIGRAVITY_PROJECT_ID
+    const envP12 = createTestEnv("agy-t06-p12-");
+    const pidLogFile = path.join(envP12.tmpRoot, "p12-agent-pid.jsonl");
+    const fakeAgentExe = envP12.createFakeAgentApi(`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(pidLogFile)}, JSON.stringify({
+  args: process.argv.slice(2),
+  envPid: process.env.ANTIGRAVITY_PROJECT_ID || null
+}) + "\\n", "utf8");
+console.log(JSON.stringify({ ok: true, conversationId: "conv-p12-clean" }));
+`);
+    const prevEnv = {
+      ANTIGRAVITY_APP_DATA_DIR: process.env.ANTIGRAVITY_APP_DATA_DIR,
+      AGY_PROJECTS_DATA_DIR: process.env.AGY_PROJECTS_DATA_DIR,
+      ANTIGRAVITY_AGENTAPI_EXE: process.env.ANTIGRAVITY_AGENTAPI_EXE,
+      ANTIGRAVITY_PROJECT_ID: process.env.ANTIGRAVITY_PROJECT_ID
+    };
+    const dP12 = await envP12.startDaemon({
+      ANTIGRAVITY_AGENTAPI_EXE: fakeAgentExe,
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-p12"
+    });
+    try {
+      process.env.ANTIGRAVITY_APP_DATA_DIR = envP12.appData;
+      process.env.AGY_PROJECTS_DATA_DIR = envP12.sharedData;
+      process.env.ANTIGRAVITY_AGENTAPI_EXE = fakeAgentExe;
+
+      const wsQuantile = envP12.makeWorkspace("quantile-regression");
+      const created = db.createProject({ name: "Quantile Regression", workspacePath: wsQuantile });
+      const internalPid = created.config.projectId;
+      assert.equal(coordinatorLauncher.isInternalAgyProjectId(internalPid, wsQuantile), true);
+      assert.equal(coordinatorLauncher.isInternalAgyProjectId("real-host-project-id", wsQuantile), false);
+
+      // Direct runAgentApi with projectId = internalPid AND process.env.ANTIGRAVITY_PROJECT_ID = internalPid -> both stripped!
+      process.env.ANTIGRAVITY_PROJECT_ID = internalPid;
+      await coordinatorLauncher.runAgentApi(["new-conversation", "hello"], {
+        projectId: internalPid,
+        cwd: wsQuantile
+      });
+
+      // Legitimate external host projectId is preserved
+      delete process.env.ANTIGRAVITY_PROJECT_ID;
+      await coordinatorLauncher.runAgentApi(["new-conversation", "hello"], {
+        projectId: "real-host-project-id",
+        cwd: wsQuantile
+      });
+
+      // Daemon /api/coordinator/ensure given hostProjectId = internalPid -> strips internalPid cleanly and binds Coordinator
+      const ensureHttp = await dP12.request(
+        "POST",
+        "/api/coordinator/ensure",
+        { "X-Sidecar-Token": dP12.token },
+        {
+          workspacePath: wsQuantile,
+          projectId: internalPid,
+          hostProjectId: internalPid,
+          autoSpawn: true
+        }
+      );
+      assert.equal(ensureHttp.status, 200);
+      assert.equal(ensureHttp.json.ok, true);
+      assert.equal(ensureHttp.json.coordinatorConversationId, "conv-p12-clean");
+
+      const loggedCalls = fs
+        .readFileSync(pidLogFile, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      assert.equal(loggedCalls.length, 3);
+      assert.equal(loggedCalls[0].envPid, null, "Internal cfg.projectId must be stripped from ANTIGRAVITY_PROJECT_ID");
+      assert.equal(loggedCalls[1].envPid, "real-host-project-id", "Verified host projectId must still be passed");
+      assert.equal(loggedCalls[2].envPid, null, "/api/coordinator/ensure must not forward internal cfg.projectId as ANTIGRAVITY_PROJECT_ID");
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      await dP12.stop();
+      await envP12.cleanup();
     }
   });
 });
