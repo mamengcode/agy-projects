@@ -1485,7 +1485,7 @@ function updateProjectSettings(workspacePath, patch = {}) {
 const dbCache = new Map();
 
 function openProjectDb(workspacePath) {
-  const absWs = path.resolve(workspacePath);
+  const absWs = resolveRealPathWithAncestor(workspacePath);
   const dbPath = path.join(getProjectDir(absWs), "state", "project_index.db");
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   let db = dbCache.get(dbPath);
@@ -1734,8 +1734,278 @@ function openProjectDb(workspacePath) {
 
   const hookCols = new Set(db.prepare("PRAGMA table_info(session_hook_state)").all().map((r) => r.name));
   ensureColumnExists(hookCols, "session_hook_state", "last_config_hash", "TEXT");
+  ensureColumnExists(hookCols, "session_hook_state", "last_invocation_num", "INTEGER NOT NULL DEFAULT 0");
   dbCache.set(dbPath, db);
   return db;
+}
+
+function checkpointAllDbs() {
+  let checkpointedCount = 0;
+  const entries = Array.from(dbCache.entries());
+  for (const [dbPath, conn] of entries) {
+    try {
+      conn.prepare("SELECT 1").get();
+    } catch {
+      dbCache.delete(dbPath);
+      continue;
+    }
+    try {
+      conn.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      checkpointedCount++;
+    } catch {}
+  }
+  return { checkpointedCount, totalCached: entries.length };
+}
+
+function closeAllDbs() {
+  let closedCount = 0;
+  const entries = Array.from(dbCache.entries());
+  for (const [dbPath, conn] of entries) {
+    try {
+      conn.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {}
+    try {
+      conn.close();
+      closedCount++;
+    } catch {}
+    dbCache.delete(dbPath);
+  }
+  return { closedCount };
+}
+
+function isSwarmMemberKilledOrAbsentForThread(appDataDir, coordId, cid, thread) {
+  let foundInRoster = false;
+  let killedInRoster = false;
+  if (coordId) {
+    const swarmDir = swarmSync.getSwarmDir(appDataDir, String(coordId));
+    if (swarmDir) {
+      const membersObj = readJsonSafe(path.join(swarmDir, "members.json"), null);
+      const members =
+        membersObj && isPlainObject(membersObj.members) ? membersObj.members : null;
+      if (members) {
+        const wantNameLower = thread?.swarm_member_name
+          ? String(thread.swarm_member_name).toLowerCase()
+          : "";
+        for (const [mKey, mVal] of Object.entries(members)) {
+          if (!mVal || typeof mVal !== "object") continue;
+          const matchCid = Boolean(cid && mVal.conversation_id && String(mVal.conversation_id) === cid);
+          const matchName = Boolean(wantNameLower && mKey.toLowerCase() === wantNameLower);
+          if (matchCid || matchName) {
+            foundInRoster = true;
+            killedInRoster = Boolean(
+              mVal.killed ||
+                mVal.desired_state === "KILLED" ||
+                mVal.phase === "KILLED" ||
+                String(mVal.state || "").toLowerCase() === "killed"
+            );
+            if (!killedInRoster) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (foundInRoster) {
+    return killedInRoster;
+  }
+  const sqlSwarmState = String(thread?.swarm_state || "").trim().toLowerCase();
+  if (sqlSwarmState && sqlSwarmState !== "killed") {
+    return false;
+  }
+  return true;
+}
+
+function pruneStaleBoundConversations(workspacePath = null, maxAgeDays = 7, { nowMs = Date.now() } = {}) {
+  const targetWs =
+    workspacePath !== undefined && workspacePath !== null && String(workspacePath).trim() !== ""
+      ? resolveRealPathWithAncestor(String(workspacePath).trim())
+      : null;
+  const days = Number.isFinite(Number(maxAgeDays)) && Number(maxAgeDays) >= 0 ? Number(maxAgeDays) : 7;
+  const cutoffMs = nowMs - days * 86400 * 1000;
+  const appDataDir = getAppDataDir();
+  const regSnap = loadRegistry();
+  if (!isPlainObject(regSnap.boundConversations)) {
+    return { prunedCount: 0, prunedConversationIds: [] };
+  }
+
+  const activeCoordinatorIds = new Set(
+    (Array.isArray(regSnap.projects) ? regSnap.projects : [])
+      .map((p) => (p && p.coordinatorConversationId ? String(p.coordinatorConversationId).trim() : ""))
+      .filter(Boolean)
+  );
+
+  const eligibleToPrune = new Set();
+  for (const [cid, entry] of Object.entries(regSnap.boundConversations)) {
+    if (!cid || !entry || typeof entry !== "object") continue;
+    if (entry.role === "coordinator" || activeCoordinatorIds.has(cid)) continue;
+    if (!entry.workspacePath) continue;
+    if (targetWs && !sameWorkspacePath(entry.workspacePath, targetWs)) continue;
+    if (!hasProjectInitialized(entry.workspacePath)) continue;
+
+    let cfg;
+    let sql;
+    try {
+      const canonEntryWs = resolveRealPathWithAncestor(entry.workspacePath);
+      cfg = loadProjectConfig(canonEntryWs);
+      if (cfg?.coordinatorConversationId && String(cfg.coordinatorConversationId).trim() === cid) continue;
+      sql = openProjectDb(canonEntryWs);
+    } catch {
+      continue;
+    }
+
+    const thread =
+      sql.prepare("SELECT * FROM threads WHERE conversation_id = ?").get(cid) ||
+      (entry.threadId ? sql.prepare("SELECT * FROM threads WHERE thread_id = ?").get(entry.threadId) : null);
+    if (!thread || thread.ui_bucket !== "resolved") continue;
+
+    const tsStr = thread.resolved_at || thread.updated_at || "";
+    const tsMs = Date.parse(tsStr);
+    if (!Number.isFinite(tsMs) || tsMs > cutoffMs) continue;
+
+    const originCoordId = thread.swarm_origin_coordinator_id || cfg?.coordinatorConversationId || null;
+    if (!isSwarmMemberKilledOrAbsentForThread(appDataDir, originCoordId, cid, thread)) {
+      continue;
+    }
+
+    eligibleToPrune.add(cid);
+  }
+
+  if (eligibleToPrune.size === 0) {
+    return { prunedCount: 0, prunedConversationIds: [] };
+  }
+
+  const prunedConversationIds = [];
+  updateRegistry((reg) => {
+    if (!isPlainObject(reg.boundConversations)) return;
+    const liveCoordIds = new Set(
+      (Array.isArray(reg.projects) ? reg.projects : [])
+        .map((p) => (p && p.coordinatorConversationId ? String(p.coordinatorConversationId).trim() : ""))
+        .filter(Boolean)
+    );
+    for (const cid of eligibleToPrune) {
+      const cur = reg.boundConversations[cid];
+      if (!cur || cur.role === "coordinator" || liveCoordIds.has(cid)) continue;
+      delete reg.boundConversations[cid];
+      prunedConversationIds.push(cid);
+    }
+  });
+
+  return { prunedCount: prunedConversationIds.length, prunedConversationIds };
+}
+
+function pruneStaleSidecarEvents(maxAgeDays = 7, { eventsDir = null, nowMs = Date.now() } = {}) {
+  const days = Number.isFinite(Number(maxAgeDays)) && Number(maxAgeDays) >= 0 ? Number(maxAgeDays) : 7;
+  const cutoffMs = nowMs - days * 86400 * 1000;
+  const dirs = [];
+  if (eventsDir) {
+    dirs.push(path.resolve(String(eventsDir)));
+  } else {
+    if (!(process.env.AGY_PROJECTS_DATA_DIR?.trim() && !process.env.ANTIGRAVITY_APP_DATA_DIR?.trim())) {
+      dirs.push(path.join(getAppDataDir(), "sidecar_data", "agy-projects", "project_hub", "events"));
+    }
+    dirs.push(path.join(getSharedDataDir(), "events"));
+  }
+
+  let deletedCount = 0;
+  for (const dir of dirs) {
+    let dirLst;
+    try {
+      dirLst = fs.lstatSync(dir);
+    } catch {
+      continue;
+    }
+    if (!dirLst.isDirectory() || dirLst.isSymbolicLink()) continue;
+    let names = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const lst = fs.lstatSync(fullPath);
+        if (!lst.isFile() || lst.isSymbolicLink()) continue;
+        if (lst.mtimeMs <= cutoffMs) {
+          fs.unlinkSync(fullPath);
+          deletedCount++;
+        }
+      } catch {}
+    }
+  }
+  return { deletedCount };
+}
+
+function sweepStaleIdleThreads(workspacePath, { nowMs = Date.now() } = {}) {
+  if (!workspacePath || !hasProjectInitialized(workspacePath)) {
+    return { resolvedCount: 0, skippedUnhandledCount: 0, cleanedWorktreeCount: 0 };
+  }
+  const absWs = resolveRealPathWithAncestor(workspacePath);
+  const cfg = loadProjectConfig(absWs);
+  if (!cfg || cfg.status !== "active") {
+    return { resolvedCount: 0, skippedUnhandledCount: 0, cleanedWorktreeCount: 0 };
+  }
+  const days = Number(cfg.orchestration?.idleAutoResolveDays || 7);
+  const cutoffIso = new Date(nowMs - days * 86400 * 1000).toISOString();
+  const sql = openProjectDb(absWs);
+
+  const stale = sql
+    .prepare(
+      "SELECT thread_id, worktree_path, repo_id, execution_backend, swarm_member_name, swarm_state, swarm_last_seq, swarm_handled_seq, last_summary FROM threads WHERE ui_bucket = 'idle' AND updated_at <= ?"
+    )
+    .all(cutoffIso);
+
+  let resolvedCount = 0;
+  let skippedUnhandledCount = 0;
+  let cleanedWorktreeCount = 0;
+
+  for (const t of stale) {
+    const isSwarm =
+      t.execution_backend === "swarm" || Boolean(t.swarm_state) || Boolean(t.swarm_member_name);
+    const lastSeq = Number(t.swarm_last_seq || 0);
+    const handledSeq = Number(t.swarm_handled_seq || 0);
+    if (isSwarm && lastSeq > handledSeq) {
+      skippedUnhandledCount++;
+      continue;
+    }
+    const prevSummary = typeof t.last_summary === "string" ? t.last_summary.trim() : "";
+    const autoSuffix = `(Auto-resolved after ${days}d idle)`;
+    const nextSummary = prevSummary
+      ? /\bAuto-resolved after \d+/i.test(prevSummary)
+        ? prevSummary
+        : `${prevSummary} ${autoSuffix}`
+      : `Auto-resolved after ${days} days idle.`;
+    updateThreadState(absWs, {
+      threadId: t.thread_id,
+      uiBucket: "resolved",
+      summary: nextSummary
+    });
+    resolvedCount++;
+    const normSwarmState = String(t.swarm_state || "").toLowerCase();
+    const isLiveOrWaitingSwarm = isSwarm && (normSwarmState === "waiting" || normSwarmState === "working");
+    if (t.worktree_path && !isLiveOrWaitingSwarm) {
+      try {
+        manageWorktree(absWs, { action: "cleanup", threadId: t.thread_id });
+        cleanedWorktreeCount++;
+      } catch {}
+    }
+  }
+
+  const lingeringResolved = sql
+    .prepare(
+      "SELECT thread_id, worktree_path, worktrees_json, repo_id FROM threads WHERE ui_bucket = 'resolved' AND (worktree_path IS NOT NULL OR worktrees_json NOT IN ('', '{}')) AND NOT ((execution_backend = 'swarm' OR swarm_member_name IS NOT NULL) AND COALESCE(swarm_state, '') IN ('waiting', 'working'))"
+    )
+    .all();
+  for (const t of lingeringResolved) {
+    try {
+      manageWorktree(absWs, { action: "cleanup", threadId: t.thread_id });
+      cleanedWorktreeCount++;
+    } catch {}
+  }
+
+  return { resolvedCount, skippedUnhandledCount, cleanedWorktreeCount };
 }
 
 // ---------- Session Lookup (Fast Hook Resolution) ----------
@@ -2105,6 +2375,31 @@ function consolidateMemories(workspacePath) {
 
 // ---------- Project Initialization & Day-1 Onboarding ----------
 
+const CODE_WORKSPACE_MANIFESTS = [
+  ".git",
+  "package.json",
+  "pyproject.toml",
+  "Cargo.toml",
+  "go.mod",
+  "Makefile",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "Gemfile",
+  "composer.json",
+  "CMakeLists.txt"
+];
+
+function isCodeWorkspace(workspacePath) {
+  if (!workspacePath) return false;
+  const absWs = resolveRealPathWithAncestor(workspacePath);
+  if (!fs.existsSync(absWs)) return false;
+  for (const marker of CODE_WORKSPACE_MANIFESTS) {
+    if (fs.existsSync(path.join(absWs, marker))) return true;
+  }
+  return false;
+}
+
 function createProject({ name, workspacePath, goal = "", instructions = "", coordinatorConversationId = null, createDirIfMissing = true }) {
   validateInstructions(instructions);
   const preAbsWs = resolveRealPathWithAncestor(workspacePath);
@@ -2151,18 +2446,28 @@ function createProject({ name, workspacePath, goal = "", instructions = "", coor
   // Seed Day-1 onboarding suggestions if no threads exist yet
   const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM threads").get();
   if (!countRow || Number(countRow.cnt) === 0) {
-    proposeThreads(absWs, [
-      {
-        title: "Map repository architecture & seed MEMORY.md",
-        description: "Perform a read-only structural scan of directories, entrypoints, and local CLAUDE.md/GEMINI.md rules, then populate initial Project Memory topics.",
-        role: "explorer"
-      },
-      {
-        title: "Audit build, lint, typecheck & CI workflows",
-        description: "Inspect package manifests, Makefiles, and GitHub Actions workflows to record exact verification commands in MEMORY.md.",
-        role: "explorer"
-      }
-    ]);
+    if (isCodeWorkspace(absWs)) {
+      proposeThreads(absWs, [
+        {
+          title: "Map repository architecture & seed MEMORY.md",
+          description: "Perform a read-only structural scan of directories, entrypoints, and local CLAUDE.md/GEMINI.md rules, then populate initial Project Memory topics.",
+          role: "explorer"
+        },
+        {
+          title: "Audit build, lint, typecheck & CI workflows",
+          description: "Inspect package manifests, Makefiles, and GitHub Actions workflows to record exact verification commands in MEMORY.md.",
+          role: "explorer"
+        }
+      ]);
+    } else {
+      proposeThreads(absWs, [
+        {
+          title: "Survey workspace documents & seed MEMORY.md",
+          description: "Perform a read-only survey of workspace folders, notes, reference files, and deliverables, then populate initial Project Memory topics.",
+          role: "explorer"
+        }
+      ]);
+    }
   }
 
   return { config: cfg, workspacePath: absWs, projectDir: pDir };
@@ -7462,6 +7767,43 @@ function buildFullWorkspaceSnapshot(workspacePath, opts = {}) {
   const swarmCap = computeSwarmCapability(ws, { swarmState: swarmRaw, cfg, dbConn: db });
   const pendingDispatches = activeDispatches.filter((d) => d.status === "pending");
 
+  const coordConvId = cfg.coordinatorConversationId ? String(cfg.coordinatorConversationId).trim() : "";
+  const coordHookRow = coordConvId
+    ? db
+        .prepare("SELECT compaction_warned, last_invocation_num FROM session_hook_state WHERE conversation_id = ?")
+        .get(coordConvId)
+    : null;
+  const warnTier = Number(coordHookRow?.compaction_warned || 0);
+  const invocationCount = Number(coordHookRow?.last_invocation_num || 0);
+  let oversizedTranscript = false;
+  if (coordConvId) {
+    try {
+      const trPath = swarmSync.getTranscriptPath(getAppDataDir(), coordConvId);
+      if (trPath && fs.existsSync(trPath)) {
+        oversizedTranscript = fs.statSync(trPath).size > 450 * 1024;
+      }
+    } catch {}
+  }
+  let memMtimeMs = 0;
+  try {
+    if (fs.existsSync(indexPath)) {
+      memMtimeMs = fs.statSync(indexPath).mtimeMs;
+    }
+  } catch {}
+  const memoryStaleDays = memMtimeMs > 0 ? Math.max(0, Math.floor((Date.now() - memMtimeMs) / (86400 * 1000))) : 0;
+  const hasPostMemoryThreadActivity =
+    memMtimeMs > 0 &&
+    rawThreads.some((t) => t.ui_bucket !== "suggested" && Number(Date.parse(t.updated_at || "")) > memMtimeMs);
+  const coordinatorHealth = {
+    compactionWarned: warnTier > 0,
+    compactionWarnTier: warnTier,
+    invocationCount,
+    memoryStaleDays,
+    wrapupRecommended: Boolean(
+      warnTier > 0 || invocationCount >= 60 || oversizedTranscript || (memoryStaleDays >= 7 && hasPostMemoryThreadActivity)
+    )
+  };
+
   return {
     initialized: true,
     ...(compactMcp ? { compactProjection: true, registeredProjectCount: fullProjects.length } : {}),
@@ -7469,6 +7811,7 @@ function buildFullWorkspaceSnapshot(workspacePath, opts = {}) {
     projects: enrichedProjects,
     activeProjectId: cfg.projectId,
     config: compactCfg,
+    coordinatorHealth,
     threads,
     resolvedThreadCount,
     ...(compactMcp ? { resolvedThreadsTruncated: resolvedThreadCount > COMPACT_MCP_RESOLVED_THREAD_CAP } : {}),
@@ -7596,6 +7939,13 @@ module.exports = {
   updateProjectSettings,
   validateInstructions,
   openProjectDb,
+  checkpointAllDbs,
+  closeAllDbs,
+  pruneStaleBoundConversations,
+  pruneStaleSidecarEvents,
+  sweepStaleIdleThreads,
+  CODE_WORKSPACE_MANIFESTS,
+  isCodeWorkspace,
   resolveSessionBinding,
   resolveActiveWorkspace,
   getMemoryPaths,

@@ -1135,4 +1135,177 @@ test("Hook router guards (AT-01..AT-05, SessionStart, PreInvocation, PreToolUse,
       "Foreign ServerName / foreign workspacePath / foreign projectId must not suppress real concurrent updates on canonWs"
     );
   });
+
+  await t.test("P2-4: recurring Coordinator compaction warning tiers (>=60, +50 steps, >450KB transcript) and coordinatorHealth memory staleness telemetry", () => {
+    const wsP24 = env.makeWorkspace("ws-p24-compaction");
+    const coordP24 = "77777777-1111-4111-8111-777777777777";
+    db.createProject({
+      name: "P2-4 Compaction Proj",
+      workspacePath: wsP24,
+      coordinatorConversationId: coordP24
+    });
+    const sql = db.openProjectDb(wsP24);
+
+    env.callHook({ hookEventName: "SessionStart", conversationId: coordP24, workspacePaths: [wsP24] });
+
+    // Below threshold (invocationNum = 59) -> quiet
+    const pre59 = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordP24,
+      workspacePaths: [wsP24],
+      invocationNum: 59
+    });
+    assert.equal(JSON.stringify(pre59).includes("[WRAP-UP RECOMMENDED]"), false);
+
+    // Tier 1 crossing (invocationNum = 60) -> warns once
+    const pre60 = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordP24,
+      workspacePaths: [wsP24],
+      invocationNum: 60
+    });
+    assert.equal(JSON.stringify(pre60).includes("[WRAP-UP RECOMMENDED]"), true);
+    assert.equal(
+      sql.prepare("SELECT compaction_warned FROM session_hook_state WHERE conversation_id = ?").get(coordP24).compaction_warned,
+      1
+    );
+
+    // Steps 61..109 -> quiet (no spam)
+    for (const step of [61, 85, 109]) {
+      const preMid = env.callHook({
+        hookEventName: "PreInvocation",
+        conversationId: coordP24,
+        workspacePaths: [wsP24],
+        invocationNum: step
+      });
+      assert.equal(JSON.stringify(preMid).includes("[WRAP-UP RECOMMENDED]"), false, `Should stay quiet at step ${step}`);
+    }
+
+    // Tier 2 crossing (+50 invocations -> invocationNum = 110) -> re-triggers warning!
+    const pre110 = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordP24,
+      workspacePaths: [wsP24],
+      invocationNum: 110
+    });
+    assert.equal(JSON.stringify(pre110).includes("[WRAP-UP RECOMMENDED]"), true);
+    assert.equal(
+      sql.prepare("SELECT compaction_warned FROM session_hook_state WHERE conversation_id = ?").get(coordP24).compaction_warned,
+      2
+    );
+
+    // Tier 3 crossing (invocationNum = 160) -> re-triggers warning!
+    const pre159 = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordP24,
+      workspacePaths: [wsP24],
+      invocationNum: 159
+    });
+    assert.equal(JSON.stringify(pre159).includes("[WRAP-UP RECOMMENDED]"), false);
+    const pre160 = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordP24,
+      workspacePaths: [wsP24],
+      invocationNum: 160
+    });
+    assert.equal(JSON.stringify(pre160).includes("[WRAP-UP RECOMMENDED]"), true);
+    assert.equal(
+      sql.prepare("SELECT compaction_warned FROM session_hook_state WHERE conversation_id = ?").get(coordP24).compaction_warned,
+      3
+    );
+
+    const snapWarned = db.buildFullWorkspaceSnapshot(wsP24, { compactMcp: true });
+    assert.equal(snapWarned.coordinatorHealth.compactionWarned, true);
+    assert.equal(snapWarned.coordinatorHealth.compactionWarnTier, 3);
+    assert.equal(snapWarned.coordinatorHealth.invocationCount, 160);
+    assert.equal(snapWarned.coordinatorHealth.wrapupRecommended, true);
+
+    // Oversized transcript (>450 KB) at low invocationNum + 15-day-stale MEMORY.md detection
+    const wsStale = env.makeWorkspace("ws-p24-stale-mem");
+    const coordStale = "88888888-1111-4111-8111-888888888888";
+    db.createProject({
+      name: "P2-4 Stale Memory",
+      workspacePath: wsStale,
+      coordinatorConversationId: coordStale
+    });
+    const memIdxPath = db.getMemoryPaths(wsStale).indexPath;
+    const fifteenDaysAgo = new Date(Date.now() - 15 * 86400 * 1000);
+    fs.utimesSync(memIdxPath, fifteenDaysAgo, fifteenDaysAgo);
+    db.registerThread(wsStale, {
+      threadId: "t-post-mem",
+      title: "Recent completed feature",
+      role: "implementer",
+      conversationId: "conv-post-mem"
+    });
+    db.updateThreadState(wsStale, { threadId: "t-post-mem", uiBucket: "resolved", summary: "Shipped feature" });
+
+    const snapStale = db.buildFullWorkspaceSnapshot(wsStale);
+    assert.equal(snapStale.coordinatorHealth.compactionWarned, false);
+    assert.ok(snapStale.coordinatorHealth.memoryStaleDays >= 14);
+    assert.equal(snapStale.coordinatorHealth.wrapupRecommended, true, "Stale MEMORY.md (>7d) with newer thread work must recommend wrap-up");
+
+    // Big transcript >450 KB triggers tier 1 warning once
+    const bigTrPath = path.join(env.tmpRoot, "oversized-transcript.jsonl");
+    fs.writeFileSync(bigTrPath, `${"x".repeat(460 * 1024)}\n`, "utf8");
+    env.callHook({ hookEventName: "SessionStart", conversationId: coordStale, workspacePaths: [wsStale] });
+    const big1 = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordStale,
+      workspacePaths: [wsStale],
+      invocationNum: 10,
+      transcriptPath: bigTrPath
+    });
+    const big2 = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordStale,
+      workspacePaths: [wsStale],
+      invocationNum: 11,
+      transcriptPath: bigTrPath
+    });
+    assert.equal(JSON.stringify(big1).includes("[WRAP-UP RECOMMENDED]"), true);
+    assert.equal(JSON.stringify(big2).includes("[WRAP-UP RECOMMENDED]"), false);
+
+    // Crossing invocationNum = 60 after >450 KB transcript already triggered tier 1 stays quiet (still tier 1), then re-warns at 110 (tier 2)
+    const big60 = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordStale,
+      workspacePaths: [wsStale],
+      invocationNum: 60,
+      transcriptPath: bigTrPath
+    });
+    assert.equal(JSON.stringify(big60).includes("[WRAP-UP RECOMMENDED]"), false, "Must not double-warn at invocationNum=60 when >450KB already warned tier 1");
+    const big110 = env.callHook({
+      hookEventName: "PreInvocation",
+      conversationId: coordStale,
+      workspacePaths: [wsStale],
+      invocationNum: 110,
+      transcriptPath: bigTrPath
+    });
+    assert.equal(JSON.stringify(big110).includes("[WRAP-UP RECOMMENDED]"), true, "Must re-warn at invocationNum=110 (tier 2)");
+
+    // Unbound coordinator (coordinatorConversationId: null) + missing MEMORY.md + O(1) statSync check without inflating invocationCount
+    const wsUnboundCoord = env.makeWorkspace("ws-p24-unbound-coord");
+    db.createProject({ name: "Unbound Coord Health", workspacePath: wsUnboundCoord, coordinatorConversationId: null });
+    const missingMemPath = db.getMemoryPaths(wsUnboundCoord).indexPath;
+    if (fs.existsSync(missingMemPath)) fs.unlinkSync(missingMemPath);
+    const snapUnbound = db.buildFullWorkspaceSnapshot(wsUnboundCoord, { compactMcp: true });
+    assert.deepEqual(snapUnbound.coordinatorHealth, {
+      compactionWarned: false,
+      compactionWarnTier: 0,
+      invocationCount: 0,
+      memoryStaleDays: 0,
+      wrapupRecommended: false
+    });
+
+    // Multi-line transcript (<450 KB) with last_invocation_num === 0 must NOT inflate invocationCount via readFileSync line count
+    const wsYoung = env.makeWorkspace("ws-p24-young-coord");
+    const coordYoung = "88888888-2222-4222-8222-888888888888";
+    db.createProject({ name: "Young Coord", workspacePath: wsYoung, coordinatorConversationId: coordYoung });
+    const youngTrPath = db.getTranscriptPath(env.appData, coordYoung);
+    fs.mkdirSync(path.dirname(youngTrPath), { recursive: true });
+    fs.writeFileSync(youngTrPath, `${'{"type":"GENERIC"}\n'.repeat(120)}`, "utf8");
+    const snapYoung = db.buildFullWorkspaceSnapshot(wsYoung);
+    assert.equal(snapYoung.coordinatorHealth.invocationCount, 0, "invocationCount must come from last_invocation_num, not JSONL step line count");
+    assert.equal(snapYoung.coordinatorHealth.wrapupRecommended, false);
+  });
 });

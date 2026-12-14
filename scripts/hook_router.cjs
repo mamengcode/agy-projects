@@ -994,22 +994,38 @@ function main() {
       }
     }
 
-    // Proactive compaction / wrap-up warning for Coordinator (>450 KB transcript OR >=60 invocations)
+    // Proactive recurring compaction / wrap-up warning for Coordinator (>450 KB transcript -> tier 1; >=60 invocations -> tier 1 + 1 per +50 steps)
     if (role === "coordinator") {
-      const warned = hookState ? Number(hookState.compaction_warned || 0) : 0;
+      const warnedTier = hookState ? Number(hookState.compaction_warned || 0) : 0;
+      const prevInvNum = hookState ? Number(hookState.last_invocation_num || 0) : 0;
+      const rawInv = Number(input.invocationNum || 0);
+      const invNum = Number.isFinite(rawInv) && rawInv > 0 ? Math.floor(rawInv) : 0;
       const oversizedTranscript = Boolean(
         input.transcriptPath && fs.existsSync(input.transcriptPath) && fs.statSync(input.transcriptPath).size > 450 * 1024
       );
-      const highInvocationCount = Number(input.invocationNum || 0) >= 60;
-      if (!warned && (oversizedTranscript || highInvocationCount)) {
-        sql.prepare("UPDATE session_hook_state SET compaction_warned = 1, updated_at = ? WHERE conversation_id = ?")
-          .run(db.nowIso(), conversationId);
+      const highInvocationCount = invNum >= 60;
+      const targetTier = Math.max(
+        highInvocationCount ? 1 + Math.floor((invNum - 60) / 50) : 0,
+        oversizedTranscript ? 1 : 0
+      );
+      if (targetTier > warnedTier) {
+        sql
+          .prepare(
+            "UPDATE session_hook_state SET compaction_warned = ?, last_invocation_num = MAX(COALESCE(last_invocation_num, 0), ?), updated_at = ? WHERE conversation_id = ?"
+          )
+          .run(targetTier, invNum, db.nowIso(), conversationId);
         injectSteps.push({
           systemMessage: {
             systemMessage:
               "[WRAP-UP RECOMMENDED] Coordinator session is approaching compaction or invocation limits. Persist active state with save_wrapup_checkpoint before running /compact or rolling over via rollover_coordinator_session."
           }
         });
+      } else if (invNum > prevInvNum) {
+        sql
+          .prepare(
+            "UPDATE session_hook_state SET last_invocation_num = MAX(COALESCE(last_invocation_num, 0), ?), updated_at = ? WHERE conversation_id = ?"
+          )
+          .run(invNum, db.nowIso(), conversationId);
       }
     }
 

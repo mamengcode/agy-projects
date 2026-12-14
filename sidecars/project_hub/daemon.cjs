@@ -1329,41 +1329,19 @@ async function runPrAutoFixTick() {
   }
 }
 
-function runStaleIdleSweep() {
+function runStaleIdleSweep(opts = {}) {
+  const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
   const reg = db.loadRegistry();
-  const nowMs = Date.now();
   for (const p of reg.projects) {
-    if (!db.hasProjectInitialized(p.workspacePath)) continue;
-    const cfg = db.loadProjectConfig(p.workspacePath);
-    if (!cfg || cfg.status !== "active") continue;
-    const days = Number(cfg.orchestration?.idleAutoResolveDays || 7);
-    const cutoffIso = new Date(nowMs - days * 86400 * 1000).toISOString();
-    const sql = db.openProjectDb(p.workspacePath);
-    // Parked waiting Swarm workers (ui_bucket = 'idle' AND swarm_state = 'waiting') remain asleep until explicitly killed or resolved past idleAutoResolveDays
-    const stale = sql
-      .prepare("SELECT thread_id, worktree_path, repo_id, execution_backend, swarm_state FROM threads WHERE ui_bucket = 'idle' AND updated_at <= ?")
-      .all(cutoffIso);
-    for (const t of stale) {
-      db.updateThreadState(p.workspacePath, {
-        threadId: t.thread_id,
-        uiBucket: "resolved",
-        summary: `Auto-resolved after ${days} days idle.`
-      });
-      const isAsleepSwarm = t.execution_backend === "swarm" && (t.swarm_state || "") === "waiting";
-      if (t.worktree_path && !isAsleepSwarm) {
-        try { db.manageWorktree(p.workspacePath, { action: "cleanup", threadId: t.thread_id }); } catch {}
-      }
+    if (!p?.workspacePath || !db.hasProjectInitialized(p.workspacePath)) continue;
+    const sweepRes = db.sweepStaleIdleThreads(p.workspacePath, { nowMs });
+    if (sweepRes.resolvedCount > 0 || sweepRes.cleanedWorktreeCount > 0) {
+      broadcastSnapshot(p.workspacePath);
     }
-    const lingeringResolved = sql
-      .prepare(
-        "SELECT thread_id, worktree_path, worktrees_json, repo_id FROM threads WHERE ui_bucket = 'resolved' AND (worktree_path IS NOT NULL OR worktrees_json NOT IN ('', '{}')) AND NOT (execution_backend = 'swarm' AND COALESCE(swarm_state, '') = 'waiting')"
-      )
-      .all();
-    for (const t of lingeringResolved) {
-      try { db.manageWorktree(p.workspacePath, { action: "cleanup", threadId: t.thread_id }); } catch {}
-    }
-    if (stale.length > 0 || lingeringResolved.length > 0) broadcastSnapshot(p.workspacePath);
   }
+  try { db.pruneStaleBoundConversations(null, 7, { nowMs }); } catch {}
+  try { db.pruneStaleSidecarEvents(7, { nowMs, eventsDir: opts.eventsDir || null }); } catch {}
+  try { db.checkpointAllDbs(); } catch {}
 }
 
 setInterval(runCronTick, 30 * 1000).unref();
@@ -3055,6 +3033,7 @@ for (const sig of ["SIGTERM", "SIGINT"]) {
     for (const proc of activeHeadlessProcs.values()) {
       try { proc.kill("SIGTERM"); } catch {}
     }
+    try { db.closeAllDbs(); } catch {}
     process.exit(0);
   });
 }

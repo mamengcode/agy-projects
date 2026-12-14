@@ -1068,10 +1068,33 @@ console.log(JSON.stringify({ ok: true }));
       });
       assert.equal(r413Header.status, 413, `Expected 413 for oversized Content-Length, got ${r413Header.status}: ${r413Header.body}`);
 
-      // Early 413 abort via chunked streaming exceeding 45 MB
+      // Early 413 abort via chunked streaming exceeding 45 MB (hardened with 5s timeout & early-response socket cleanup)
       const r413Stream = await new Promise((resolve, reject) => {
-        let resolved = false;
-        const req = http.request(
+        let settled = false;
+        let stopPushing = false;
+        let sawStatus = 0;
+        let sawBody = "";
+        let req = null;
+
+        const finish = (err, val) => {
+          if (settled) return;
+          settled = true;
+          stopPushing = true;
+          clearTimeout(failTimer);
+          try { req?.destroy(); } catch {}
+          if (err) reject(err);
+          else resolve(val);
+        };
+
+        const failTimer = setTimeout(() => {
+          if (sawStatus) {
+            finish(null, { status: sawStatus, body: sawBody });
+          } else {
+            finish(new Error("Timed out after 5s waiting for 413 chunked stream response"));
+          }
+        }, 5000);
+
+        req = http.request(
           {
             hostname: "127.0.0.1",
             port: daemon.port,
@@ -1086,29 +1109,45 @@ console.log(JSON.stringify({ ok: true }));
             }
           },
           (res) => {
-            let body = "";
-            res.on("data", (c) => { body += c; });
-            res.on("end", () => {
-              if (!resolved) {
-                resolved = true;
-                resolve({ status: res.statusCode, body });
-              }
+            stopPushing = true;
+            sawStatus = res.statusCode || 0;
+            res.on("data", (c) => { sawBody += c; });
+            res.on("end", () => finish(null, { status: sawStatus, body: sawBody }));
+            res.on("close", () => finish(null, { status: sawStatus, body: sawBody }));
+            res.on("error", () => {
+              if (sawStatus) finish(null, { status: sawStatus, body: sawBody });
             });
           }
         );
-        req.on("error", () => {});
+        req.on("error", (err) => {
+          stopPushing = true;
+          if (sawStatus) {
+            finish(null, { status: sawStatus, body: sawBody });
+          } else if (err && err.code !== "EPIPE" && err.code !== "ECONNRESET") {
+            finish(err);
+          }
+        });
         const oneMb = Buffer.alloc(1024 * 1024, 0x61);
         let sent = 0;
         function pushNext() {
-          while (!resolved && sent < 47) {
+          if (settled || stopPushing) return;
+          while (!settled && !stopPushing && sent < 47) {
             sent++;
-            const ok = req.write(oneMb);
+            let ok = false;
+            try {
+              ok = req.write(oneMb);
+            } catch {
+              stopPushing = true;
+              return;
+            }
             if (!ok) {
               req.once("drain", pushNext);
               return;
             }
           }
-          if (!resolved) req.end();
+          if (!settled && !stopPushing) {
+            try { req.end(); } catch {}
+          }
         }
         pushNext();
       });
@@ -1538,5 +1577,258 @@ console.log(JSON.stringify({ ok: true }));
     const idA2 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: identFileA, syncEmbeddings: false });
     assert.equal(idA2.item.item_id, idA1.item.item_id, "Editing original external file A still updates library/inputs/notes.md in place");
     assert.equal(idA2.item.rel_path, "library/inputs/notes.md");
+  });
+
+  await t.test("P2-3 & P3-1: non-destructive stale idle sweep (preserves last_summary & skips unhandled Swarm activity) and housekeeping (WAL checkpoint, boundConversations pruning, events rotation, closeAllDbs)", () => {
+    // 1. Coordinator SKILL.md hygiene check for killing finished waiting Swarm workers
+    const coordSkill = fs.readFileSync(
+      path.join(env.REPO_ROOT, "skills", "project-coordinator", "SKILL.md"),
+      "utf8"
+    );
+    assert.match(coordSkill, /swarm\{action:"kill",\s*name\}/);
+    assert.match(coordSkill, /zombie/i);
+
+    const wsHk = env.makeWorkspace("ws-p23-p31-hk");
+    const coordHk = "99999999-1111-4111-8111-999999999999";
+    db.createProject({
+      name: "Housekeeping Proj",
+      workspacePath: wsHk,
+      coordinatorConversationId: coordHk
+    });
+    const sql = db.openProjectDb(wsHk);
+    const oldTenDaysIso = new Date(Date.now() - 10 * 86400 * 1000).toISOString();
+    const recentTwoDaysIso = new Date(Date.now() - 2 * 86400 * 1000).toISOString();
+
+    // 2. P2-3: Stale idle threads (preserve last_summary, fallback when empty, skip unhandled Swarm posts)
+    db.registerThread(wsHk, {
+      threadId: "t-idle-with-summary",
+      title: "Repo bind hardening",
+      role: "implementer",
+      conversationId: "conv-idle-summary"
+    });
+    db.updateThreadState(wsHk, {
+      threadId: "t-idle-with-summary",
+      uiBucket: "idle",
+      summary: "Implemented 976-line repo-bind & SSE eviction fix"
+    });
+    sql.prepare("UPDATE threads SET updated_at = ? WHERE thread_id = 't-idle-with-summary'").run(oldTenDaysIso);
+
+    db.registerThread(wsHk, {
+      threadId: "t-idle-no-summary",
+      title: "Empty summary worker",
+      role: "explorer",
+      conversationId: "conv-idle-empty"
+    });
+    db.updateThreadState(wsHk, { threadId: "t-idle-no-summary", uiBucket: "idle" });
+    sql.prepare("UPDATE threads SET last_summary = NULL, updated_at = ? WHERE thread_id = 't-idle-no-summary'").run(oldTenDaysIso);
+
+    db.registerThread(wsHk, {
+      threadId: "t-idle-unhandled-swarm",
+      title: "Unhandled Swarm board post",
+      role: "implementer",
+      conversationId: "conv-idle-unhandled",
+      executionBackend: "swarm",
+      swarmMemberName: "unhandled-worker",
+      swarmState: "waiting",
+      swarmOriginCoordinatorId: coordHk
+    });
+    sql
+      .prepare(
+        "UPDATE threads SET ui_bucket = 'idle', server_status = 'idle', swarm_last_seq = 15, swarm_handled_seq = 12, last_summary = 'Pending review', updated_at = ? WHERE thread_id = 't-idle-unhandled-swarm'"
+      )
+      .run(oldTenDaysIso);
+
+    const sweepOut = db.sweepStaleIdleThreads(wsHk);
+    assert.equal(sweepOut.resolvedCount, 2);
+    assert.equal(sweepOut.skippedUnhandledCount, 1);
+
+    const rWithSum = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-idle-with-summary'").get();
+    assert.equal(rWithSum.ui_bucket, "resolved");
+    assert.equal(
+      rWithSum.last_summary,
+      "Implemented 976-line repo-bind & SSE eviction fix (Auto-resolved after 7d idle)"
+    );
+
+    const rNoSum = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-idle-no-summary'").get();
+    assert.equal(rNoSum.ui_bucket, "resolved");
+    assert.equal(rNoSum.last_summary, "Auto-resolved after 7 days idle.");
+
+    const rUnhandled = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-idle-unhandled-swarm'").get();
+    assert.equal(rUnhandled.ui_bucket, "idle", "Swarm worker with swarm_last_seq > swarm_handled_seq must NOT be auto-resolved");
+    assert.equal(rUnhandled.last_summary, "Pending review");
+
+    // 2b. Re-idling previously auto-resolved threads (both summary forms) and re-sweeping must NOT append duplicate suffixes
+    sql.prepare("UPDATE threads SET ui_bucket = 'idle', server_status = 'idle', updated_at = ? WHERE thread_id IN ('t-idle-with-summary', 't-idle-no-summary')").run(oldTenDaysIso);
+    db.sweepStaleIdleThreads(wsHk);
+    assert.equal(
+      sql.prepare("SELECT last_summary FROM threads WHERE thread_id = 't-idle-with-summary'").get().last_summary,
+      "Implemented 976-line repo-bind & SSE eviction fix (Auto-resolved after 7d idle)",
+      "Re-sweeping suffixed summary must not append duplicate suffix"
+    );
+    assert.equal(
+      sql.prepare("SELECT last_summary FROM threads WHERE thread_id = 't-idle-no-summary'").get().last_summary,
+      "Auto-resolved after 7 days idle.",
+      "Re-sweeping default 'Auto-resolved after N days idle.' summary must not append duplicate suffix"
+    );
+
+    // 2c. Waiting Swarm worker with a provisioned git worktree keeps its worktree intact when swept
+    const wsHkGit = env.makeGitRepo("ws-p23-wt-shield");
+    db.createProject({ name: "Sweep WT Shield", workspacePath: wsHkGit, coordinatorConversationId: "coord-wt-shield" });
+    db.registerThread(wsHkGit, {
+      threadId: "t-swarm-wt-waiting",
+      title: "Waiting Swarm WT",
+      role: "implementer",
+      conversationId: "conv-swarm-wt-wait",
+      workspaceMode: "worktree",
+      executionBackend: "swarm",
+      swarmMemberName: "wt-waiter",
+      swarmState: "waiting",
+      swarmOriginCoordinatorId: "coord-wt-shield"
+    });
+    const wtCreated = db.manageWorktree(wsHkGit, { action: "create", threadId: "t-swarm-wt-waiting" });
+    assert.equal(fs.existsSync(wtCreated.worktreePath), true);
+    db.openProjectDb(wsHkGit)
+      .prepare("UPDATE threads SET ui_bucket = 'idle', server_status = 'idle', updated_at = ? WHERE thread_id = 't-swarm-wt-waiting'")
+      .run(oldTenDaysIso);
+    const wtSweep = db.sweepStaleIdleThreads(wsHkGit);
+    assert.equal(wtSweep.resolvedCount, 1);
+    assert.equal(wtSweep.cleanedWorktreeCount, 0);
+    assert.equal(fs.existsSync(wtCreated.worktreePath), true, "Waiting Swarm worker's worktree must NOT be deleted on idle sweep");
+    db.manageWorktree(wsHkGit, { action: "cleanup", threadId: "t-swarm-wt-waiting" });
+
+    // 3. P3-1: pruneStaleBoundConversations (prune >7d resolved killed/absent workers; preserve Coordinator, live/working, recent resolved, & un-killed waiting Swarm workers)
+    const swarmDir = path.join(env.appData, "brain", coordHk, ".system_generated", "swarm");
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          "killed-old-worker": { role: "worker", conversation_id: "conv-old-killed", killed: true, phase: "KILLED" },
+          "zombie-waiting-worker": { role: "worker", conversation_id: "conv-old-zombie-waiting", killed: false, desired_state: "RUNNING", phase: "WAITING" }
+        }
+      }),
+      "utf8"
+    );
+
+    // Working worker -> KEEP
+    db.registerThread(wsHk, {
+      threadId: "t-hk-working",
+      title: "Active working",
+      role: "implementer",
+      conversationId: "conv-hk-working"
+    });
+    // Recent resolved (<7d) -> KEEP
+    db.registerThread(wsHk, {
+      threadId: "t-hk-recent",
+      title: "Recent resolved",
+      role: "implementer",
+      conversationId: "conv-hk-recent"
+    });
+    db.updateThreadState(wsHk, { threadId: "t-hk-recent", uiBucket: "resolved" });
+    sql.prepare("UPDATE threads SET resolved_at = ?, updated_at = ? WHERE thread_id = 't-hk-recent'").run(recentTwoDaysIso, recentTwoDaysIso);
+
+    // Old resolved (>7d) + live waiting in members.json -> KEEP
+    db.registerThread(wsHk, {
+      threadId: "t-hk-zombie",
+      title: "Zombie waiting",
+      role: "implementer",
+      conversationId: "conv-old-zombie-waiting",
+      executionBackend: "swarm",
+      swarmMemberName: "zombie-waiting-worker",
+      swarmState: "waiting",
+      swarmOriginCoordinatorId: coordHk
+    });
+    db.updateThreadState(wsHk, { threadId: "t-hk-zombie", uiBucket: "resolved" });
+    sql.prepare("UPDATE threads SET resolved_at = ?, updated_at = ? WHERE thread_id = 't-hk-zombie'").run(oldTenDaysIso, oldTenDaysIso);
+
+    // Old resolved (>7d) + killed in members.json -> PRUNE
+    db.registerThread(wsHk, {
+      threadId: "t-hk-killed",
+      title: "Old killed swarm",
+      role: "implementer",
+      conversationId: "conv-old-killed",
+      executionBackend: "swarm",
+      swarmMemberName: "killed-old-worker",
+      swarmState: "killed",
+      swarmOriginCoordinatorId: coordHk
+    });
+    db.updateThreadState(wsHk, { threadId: "t-hk-killed", uiBucket: "resolved" });
+    sql.prepare("UPDATE threads SET resolved_at = ?, updated_at = ? WHERE thread_id = 't-hk-killed'").run(oldTenDaysIso, oldTenDaysIso);
+
+    // Old resolved (>7d) subagent / absent from members.json -> PRUNE
+    sql.prepare("UPDATE threads SET resolved_at = ?, updated_at = ? WHERE thread_id = 't-idle-with-summary'").run(oldTenDaysIso, oldTenDaysIso);
+
+    const pruneRes = db.pruneStaleBoundConversations(wsHk, 7);
+    assert.ok(pruneRes.prunedConversationIds.includes("conv-old-killed"));
+    assert.ok(pruneRes.prunedConversationIds.includes("conv-idle-summary"));
+    const boundAfter = db.loadRegistry().boundConversations;
+    assert.equal(Boolean(boundAfter[coordHk]), true, "Active Coordinator must NEVER be pruned");
+    assert.equal(Boolean(boundAfter["conv-hk-working"]), true, "Active working worker must NEVER be pruned");
+    assert.equal(Boolean(boundAfter["conv-hk-recent"]), true, "Recent (<7d) resolved worker must NOT be pruned");
+    assert.equal(Boolean(boundAfter["conv-old-zombie-waiting"]), true, "Un-killed waiting Swarm worker must NOT be pruned");
+    assert.equal(Boolean(boundAfter["conv-old-killed"]), false, "Old killed Swarm worker must be pruned");
+    assert.equal(Boolean(boundAfter["conv-idle-summary"]), false, "Old absent-member resolved worker must be pruned");
+
+    // 4. P3-1: events/*.json rotation (>7 days deleted; fresh .json & non-.json preserved)
+    const eventsDir = path.join(env.appData, "sidecar_data", "agy-projects", "project_hub", "events");
+    fs.mkdirSync(eventsDir, { recursive: true });
+    const oldEventPath = path.join(eventsDir, "20261114_old.json");
+    const freshEventPath = path.join(eventsDir, "20261214_fresh.json");
+    const nonJsonPath = path.join(eventsDir, "keep.txt");
+    fs.writeFileSync(oldEventPath, '{"ev":1}', "utf8");
+    fs.writeFileSync(freshEventPath, '{"ev":2}', "utf8");
+    fs.writeFileSync(nonJsonPath, "keep", "utf8");
+    const tenDaysAgoDate = new Date(Date.now() - 10 * 86400 * 1000);
+    fs.utimesSync(oldEventPath, tenDaysAgoDate, tenDaysAgoDate);
+    fs.utimesSync(nonJsonPath, tenDaysAgoDate, tenDaysAgoDate);
+
+    const evRot = db.pruneStaleSidecarEvents(7);
+    assert.equal(evRot.deletedCount, 1);
+    assert.equal(fs.existsSync(oldEventPath), false);
+    assert.equal(fs.existsSync(freshEventPath), true);
+    assert.equal(fs.existsSync(nonJsonPath), true);
+
+    // 4b. Negative tests: symlinked .json file inside events/ and symlinked events/ directory itself are NEVER traversed/deleted
+    const outsideEventsDir = path.join(env.tmpRoot, "outside-events-protected");
+    fs.mkdirSync(outsideEventsDir, { recursive: true });
+    const protectedJson = path.join(outsideEventsDir, "protected_old.json");
+    fs.writeFileSync(protectedJson, '{"secret":true}', "utf8");
+    fs.utimesSync(protectedJson, tenDaysAgoDate, tenDaysAgoDate);
+    const symFileInEvents = path.join(eventsDir, "sym_old.json");
+    fs.symlinkSync(protectedJson, symFileInEvents);
+    assert.equal(db.pruneStaleSidecarEvents(7, { eventsDir }).deletedCount, 0);
+    assert.equal(fs.existsSync(protectedJson), true, "Target of symlinked .json inside events/ must not be deleted");
+    assert.equal(fs.lstatSync(symFileInEvents).isSymbolicLink(), true, "Symlink inside events/ must not be unlinked");
+
+    const symEventsDir = path.join(env.tmpRoot, "symlinked-events-dir");
+    fs.symlinkSync(outsideEventsDir, symEventsDir);
+    assert.equal(db.pruneStaleSidecarEvents(7, { eventsDir: symEventsDir }).deletedCount, 0);
+    assert.equal(fs.existsSync(protectedJson), true, "Symlinked events/ directory must never be traversed");
+
+    // 5. P3-1: Canonical dbCache key across symlink/case variants + SQLite WAL TRUNCATE checkpointing & closeAllDbs()
+    const symWsAlias = path.join(env.tmpRoot, "sym-hk-alias");
+    fs.symlinkSync(db.resolveRealPathWithAncestor(wsHk), symWsAlias);
+    assert.equal(db.openProjectDb(symWsAlias), db.openProjectDb(wsHk), "openProjectDb must share canonical cached handle");
+    const dbFilePath = path.join(db.getProjectDir(wsHk), "state", "project_index.db");
+    const walFilePath = `${dbFilePath}-wal`;
+    // Write payload into SQLite so WAL accumulates pages
+    db.ingestLibraryItem(wsHk, {
+      category: "input",
+      filename: "wal-bulk.md",
+      content: `# WAL Payload\n${"Line of text to grow WAL pages.\n".repeat(400)}`,
+      syncEmbeddings: false
+    });
+    const chk = db.checkpointAllDbs();
+    assert.ok(chk.checkpointedCount >= 1);
+    if (fs.existsSync(walFilePath)) {
+      assert.equal(fs.statSync(walFilePath).size, 0, "PRAGMA wal_checkpoint(TRUNCATE) must truncate .db-wal to 0 bytes");
+    }
+    assert.ok(fs.statSync(dbFilePath).size > 4096, "Main .db file must receive checkpointed WAL pages");
+
+    const closed = db.closeAllDbs();
+    assert.ok(closed.closedCount >= 1);
+    // Subsequent openProjectDb transparently re-opens cleanly
+    const reopened = db.openProjectDb(wsHk);
+    assert.equal(Number(reopened.prepare("SELECT 1 AS ok").get().ok), 1);
   });
 });

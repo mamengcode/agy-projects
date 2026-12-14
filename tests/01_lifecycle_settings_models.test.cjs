@@ -300,4 +300,34 @@ test("Project lifecycle, registry, workspace resolution (GAP-04), and settings/m
     fs.symlinkSync(loopA, loopB);
     assert.equal(db.isPathInsideDir(path.join(loopA, "file.txt"), canonicalWs), false);
   });
+
+  await t.test("P3-2: workspace-aware Day-1 suggested threads (1 generic doc survey for non-code workspaces vs 2 repo/CI threads for code workspaces)", () => {
+    // 1. Plain non-code workspace (e.g. apartment search / documents folder)
+    const wsDocs = env.makeWorkspace("housing-for-school");
+    fs.writeFileSync(path.join(wsDocs, "lease-notes.md"), "# Apartment Notes\n", "utf8");
+    assert.equal(db.isCodeWorkspace(wsDocs), false);
+    db.createProject({ name: "Housing for School", workspacePath: wsDocs });
+    const docsThreads = db.openProjectDb(wsDocs).prepare("SELECT * FROM threads ORDER BY created_at ASC").all();
+    assert.equal(docsThreads.length, 1, "Non-code workspace must seed 1 generic document survey thread");
+    assert.equal(docsThreads[0].title, "Survey workspace documents & seed MEMORY.md");
+    assert.equal(docsThreads[0].role, "explorer");
+    assert.equal(docsThreads[0].ui_bucket, "suggested");
+
+    // 2. Git repository workspace -> 2 software explorer threads
+    const wsGitCode = env.makeGitRepo("git-code-proj");
+    assert.equal(db.isCodeWorkspace(wsGitCode), true);
+    db.createProject({ name: "Git Code Proj", workspacePath: wsGitCode });
+    const gitThreads = db.openProjectDb(wsGitCode).prepare("SELECT * FROM threads ORDER BY created_at ASC").all();
+    assert.equal(gitThreads.length, 2, "Git code workspace must seed 2 software/CI explorer threads");
+    assert.ok(gitThreads.some((th) => th.title.includes("Map repository architecture")));
+    assert.ok(gitThreads.some((th) => th.title.includes("Audit build, lint, typecheck & CI workflows")));
+
+    // 3. Manifest-only code workspace (no .git yet, e.g. pyproject.toml / package.json) -> 2 software explorer threads
+    const wsManifest = env.makeWorkspace("python-manifest-proj");
+    fs.writeFileSync(path.join(wsManifest, "pyproject.toml"), '[project]\nname = "quantile"\n', "utf8");
+    assert.equal(db.isCodeWorkspace(wsManifest), true);
+    db.createProject({ name: "Quantile Manifest Proj", workspacePath: wsManifest });
+    const manifestThreads = db.openProjectDb(wsManifest).prepare("SELECT * FROM threads").all();
+    assert.equal(manifestThreads.length, 2, "Manifest code workspace must seed 2 software/CI explorer threads");
+  });
 });

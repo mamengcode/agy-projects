@@ -555,11 +555,11 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
         await daemon.stop();
       }
 
-      // 3. Reachable daemon returning 502 (AGY_AGENTAPI_TIMEOUT_MS=200) must NOT fall back to duplicate spawn in MCP
+      // 3. Reachable daemon returning 502 (AGY_AGENTAPI_TIMEOUT_MS=350) must NOT fall back to duplicate spawn in MCP
       const sleepFakePath = path.join(subEnv.tmpRoot, "sleep-agentapi");
       fs.writeFileSync(
         sleepFakePath,
-        "#!/usr/bin/env node\nsetTimeout(() => console.log(JSON.stringify({ ok: true, conversationId: 'conv-late' })), 1500);\n",
+        "#!/usr/bin/env node\nsetTimeout(() => console.log(JSON.stringify({ ok: true, conversationId: 'conv-late' })), 2500);\n",
         { mode: 0o755 }
       );
       const mcpCallsPath = path.join(subEnv.tmpRoot, "mcp-dup-calls.txt");
@@ -571,7 +571,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
       );
       const daemon502 = await subEnv.startDaemon({
         ANTIGRAVITY_AGENTAPI_EXE: sleepFakePath,
-        AGY_AGENTAPI_TIMEOUT_MS: "200"
+        AGY_AGENTAPI_TIMEOUT_MS: "350"
       });
       try {
         const ws502 = subEnv.makeWorkspace("mcp-daemon-502");
@@ -599,10 +599,13 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
       // 4. Raw socket ETIMEDOUT against slow sidecar must NOT fall back to duplicate spawn in MCP
       const slowServer = http.createServer((req, res) => {
         if (req.url === "/api/coordinator/ensure") {
-          setTimeout(() => {
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: true }));
-          }, 600);
+          const tmr = setTimeout(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: true }));
+            }
+          }, 1800);
+          tmr.unref?.();
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -628,7 +631,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
           ],
           {
             ANTIGRAVITY_AGENTAPI_EXE: mcpDupAgentPath,
-            AGY_SIDECAR_ENSURE_TIMEOUT_MS: "150"
+            AGY_SIDECAR_ENSURE_TIMEOUT_MS: "350"
           }
         );
         const toutRes = JSON.parse(rTout[0].result.content[0].text);
@@ -638,6 +641,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
         assert.equal(toutRes.timedOut, true);
         assert.equal(fs.existsSync(mcpCallsPath), false, "MCP must NOT fall back to direct spawn on socket ETIMEDOUT");
       } finally {
+        slowServer.closeAllConnections?.();
         await new Promise((resolve) => slowServer.close(resolve));
       }
 
@@ -807,9 +811,14 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
     const rawOverviewText = replies1.find((r) => r.id === 1).result.content[0].text;
     const mcpOverview = JSON.parse(rawOverviewText);
 
-    // 1. Compact MCP overview assertions
+    // 1. Compact MCP overview assertions + P2-4 coordinatorHealth telemetry
     assert.equal(mcpOverview.initialized, true);
     assert.equal(mcpOverview.compactProjection, true);
+    assert.ok(mcpOverview.coordinatorHealth && typeof mcpOverview.coordinatorHealth === "object");
+    assert.equal(typeof mcpOverview.coordinatorHealth.compactionWarned, "boolean");
+    assert.equal(typeof mcpOverview.coordinatorHealth.invocationCount, "number");
+    assert.equal(typeof mcpOverview.coordinatorHealth.memoryStaleDays, "number");
+    assert.equal(typeof mcpOverview.coordinatorHealth.wrapupRecommended, "boolean");
     assert.equal(mcpOverview.memory.topicBodiesOmitted, true);
     assert.equal(mcpOverview.memory.topics.length, 4);
     for (const topic of mcpOverview.memory.topics) {

@@ -22,7 +22,7 @@ description: Orchestrates an AGY Project (Claude Code Projects architecture): Da
 - **Steer, switch models & clean up Swarm workers:**
   1. Steer or assign follow-ups on an existing worker thread via `post_message` (`@<member> ...`), keeping any raw untrusted PR/issue content out of public board posts (attach context safely via Hub dispatches / `get_dispatch_context`).
   2. Switch models only while the target worker is `waiting` using `swarm{action:"model", name, model}`.
-  3. Terminate finished workers only after landing their branch/worktree or upon explicit user request via `swarm{action:"kill", name}`.
+  3. Terminate finished `waiting` workers once their work is reviewed and landed (or upon explicit user request) via `swarm{action:"kill", name}` so completed `waiting` workers do not linger on the Swarm roster as idle zombies.
   4. When waiting for asynchronous workers, call `swarm_wait(since=<last_seq>)` (`0` on Turn 1 if unread) or stop calling tools cleanly so Antigravity resumes you on `@coordinator` mentions.
 - **Non-Swarm fallback:** Only when built-in Swarm is disabled or remote (`executionEngine !== "swarm"`): when `executionEngine === "subagent"`, spawn `invoke_subagent`, bind `conversationId` via `register_thread`, and steer with `send_message` + `update_thread_state`; when `executionEngine === "headless"`, dispatch Headless SDK workers from Project Hub, cron routines, or PR auto-fix.
 
@@ -32,5 +32,5 @@ description: Orchestrates an AGY Project (Claude Code Projects architecture): Da
 ## 4. Compaction & Rollover Protocol
 - Before `/compact` or rolling over a long Coordinator session:
   1. Call `upsert_memory` with any unrecorded architectural decisions.
-  2. Land or document active Swarm workers, then call `save_wrapup_checkpoint` listing current focus, completed threads, active `conversationId`s, Swarm members, open blockers, and immediate next steps (or roll over via Project Hub / `rollover_coordinator_session`, which settles active Swarm threads to `idle`, frees concurrency quota, preserves board history under `swarm_origin_coordinator_id`, and records `## Prior Swarm Workers` into `wrapup_checkpoint.md`).
+  2. Kill finished `waiting` Swarm workers whose deliverables/branches are already landed or reviewed via `swarm{action:"kill", name}` so zombie `waiting` workers do not accumulate across rollovers; land or document any genuinely in-flight Swarm workers, then call `save_wrapup_checkpoint` listing current focus, completed threads, active `conversationId`s, Swarm members, open blockers, and immediate next steps (or roll over via Project Hub / `rollover_coordinator_session`, which settles active Swarm threads to `idle`, frees concurrency quota, preserves board history under `swarm_origin_coordinator_id`, and records `## Prior Swarm Workers` into `wrapup_checkpoint.md`).
   3. Surface `[Project Hub](sidecar://agy-projects/project_hub/ui.html)` and `[Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false)` so the user can track threads or start a fresh Coordinator session safely.

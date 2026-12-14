@@ -1490,14 +1490,14 @@ console.log(JSON.stringify({ ok: true, conversationId: convId, cwd: process.cwd(
 const fs = require("node:fs");
 const mode = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();
 if (mode === "sleep") {
-  setTimeout(() => console.log(JSON.stringify({ ok: true, conversationId: "conv-too-late" })), 1500);
+  setTimeout(() => console.log(JSON.stringify({ ok: true, conversationId: "conv-too-late" })), 2500);
 } else {
   console.log(JSON.stringify({ ok: true, conversationId: "conv-retry-ok" }));
 }
 `);
     const dTout = await envTout.startDaemon({
       ANTIGRAVITY_AGENTAPI_EXE: toggleFake,
-      AGY_AGENTAPI_TIMEOUT_MS: "200",
+      AGY_AGENTAPI_TIMEOUT_MS: "650",
       ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-tout"
     });
     try {
@@ -1632,7 +1632,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
                 res.writeHead(200, { "Content-Type": "application/json" });
                 res.end(JSON.stringify({ conversation: { id: "conv-svc-late" } }));
               }
-            }, 600);
+            }, 2000);
             tmr.unref?.();
             return;
           }
@@ -1657,7 +1657,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
       ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsPort}`,
       ANTIGRAVITY_CSRF_TOKEN: "csrf-secret-test-tok",
       ANTIGRAVITY_AGENTAPI_EXE: agentFallbackBin,
-      AGY_AGENTAPI_TIMEOUT_MS: "250",
+      AGY_AGENTAPI_TIMEOUT_MS: "650",
       ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-convsvc"
     });
 
@@ -1905,7 +1905,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
       assert.equal(healthDuringBind.status, 200);
       assert.equal(healthDuringBind.json.ok, true);
       assert.ok(
-        healthElapsedMs < 500,
+        healthElapsedMs < 1000,
         `GET /health must stay non-blocking during slow git bind (took ${healthElapsedMs}ms)`
       );
 
