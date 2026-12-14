@@ -33,11 +33,18 @@ test("MCP JSON-RPC protocol, tool schemas (GAP-01, GAP-05), and tool round-trips
     assert.equal(replies.find((r) => r.id === 6).error.code, -32601);
 
     const tools = replies.find((r) => r.id === 3).result.tools;
-    assert.equal(tools.length, 23);
+    assert.equal(tools.length, 24);
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
 
-    // GAP-01 tools present
-    for (const reqTool of ["claim_hub_dispatch", "fail_hub_dispatch", "get_dispatch_context", "propose_threads", "register_thread"]) {
+    // GAP-01 & P0-1 tools present
+    for (const reqTool of [
+      "claim_hub_dispatch",
+      "fail_hub_dispatch",
+      "get_dispatch_context",
+      "propose_threads",
+      "register_thread",
+      "unregister_project"
+    ]) {
       assert.ok(byName.has(reqTool), `missing tool ${reqTool}`);
     }
 

@@ -1301,4 +1301,107 @@ console.log(JSON.stringify({ ok: true }));
     });
     assert.equal(ghInvoked, 0, "syncPullRequestsAsync must skip gh when repo.local_path does not exist");
   });
+
+  await t.test("P0-1: getSharedDataDir NODE_TEST_CONTEXT guard and helpers.cleanup() __disposed__ pin", async () => {
+    const prevDataDir = process.env.AGY_PROJECTS_DATA_DIR;
+    const prevAppDir = process.env.ANTIGRAVITY_APP_DATA_DIR;
+    try {
+      process.env.AGY_PROJECTS_DATA_DIR = "";
+      assert.throws(() => db.getSharedDataDir(), /NODE_TEST_CONTEXT/i);
+
+      delete process.env.AGY_PROJECTS_DATA_DIR;
+      delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+      const subEnv = createTestEnv("agy-disposed-check-");
+      subEnv.applyProcessEnv();
+      assert.equal(process.env.AGY_PROJECTS_DATA_DIR, subEnv.sharedData);
+      await subEnv.cleanup();
+      assert.equal(process.env.AGY_PROJECTS_DATA_DIR, path.join(subEnv.tmpRoot, "__disposed__"));
+      assert.equal(process.env.ANTIGRAVITY_APP_DATA_DIR, path.join(subEnv.tmpRoot, "__disposed__"));
+    } finally {
+      process.env.AGY_PROJECTS_DATA_DIR = prevDataDir;
+      process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppDir;
+    }
+  });
+
+  await t.test("P0-1: listProjects workspaceExists, unregisterProject, MCP unregister_project, and POST /api/projects/unregister", async () => {
+    const wsAlive = env.makeWorkspace("unreg-alive-ws");
+    const wsGone = env.makeWorkspace("unreg-gone-ws");
+    const wsMcp = env.makeWorkspace("unreg-mcp-ws");
+
+    const projAlive = db.createProject({ name: "Alive Proj", workspacePath: wsAlive });
+    const projGone = db.createProject({ name: "Gone Proj", workspacePath: wsGone, coordinatorConversationId: "coord-gone-1" });
+    const projMcp = db.createProject({ name: "MCP Unreg Proj", workspacePath: wsMcp });
+    const projAliveId = projAlive.config.projectId;
+    const projGoneId = projGone.config.projectId;
+    const projMcpId = projMcp.config.projectId;
+
+    db.registerThread(wsGone, {
+      role: "implementer",
+      title: "Bound Worker",
+      conversationId: "worker-gone-1"
+    });
+    db.selectProject({ projectId: projGoneId });
+
+    // Remove wsGone directory on disk to simulate missing workspace
+    fs.rmSync(wsGone, { recursive: true, force: true });
+
+    const listedBefore = db.listProjects({ includeArchived: true });
+    const aliveEntry = listedBefore.projects.find((p) => p.projectId === projAliveId);
+    const goneEntry = listedBefore.projects.find((p) => p.projectId === projGoneId);
+    assert.equal(aliveEntry?.workspaceExists, true);
+    assert.equal(goneEntry?.workspaceExists, false);
+    assert.equal(listedBefore.activeProjectId, projGoneId);
+
+    const daemon = await env.startDaemon();
+    try {
+      const unauth = await daemon.request("POST", "/api/projects/unregister", {}, { projectId: projGoneId });
+      assert.equal(unauth.status, 401);
+
+      const badReq = await daemon.request("POST", "/api/projects/unregister", { "X-Sidecar-Token": daemon.token }, {});
+      assert.equal(badReq.status, 400);
+
+      const unregRes = await daemon.request(
+        "POST",
+        "/api/projects/unregister",
+        { "X-Sidecar-Token": daemon.token },
+        { projectId: projGoneId }
+      );
+      assert.equal(unregRes.status, 200);
+      assert.equal(unregRes.json.ok, true);
+      assert.equal(unregRes.json.clearedActiveProjectId, true);
+      assert.ok(unregRes.json.prunedBindings >= 1);
+      assert.equal(unregRes.json.activeProjectId, null);
+      assert.equal(unregRes.json.projects.some((p) => p.projectId === projGoneId), false);
+      assert.equal(unregRes.json.projects.some((p) => p.projectId === projAliveId), true);
+    } finally {
+      await daemon.stop();
+    }
+
+    const regAfterHttp = db.loadRegistry();
+    assert.equal(regAfterHttp.activeProjectId, null);
+    assert.equal(Object.prototype.hasOwnProperty.call(regAfterHttp.boundConversations, "worker-gone-1"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(regAfterHttp.boundConversations, "coord-gone-1"), false);
+
+    // Unregister via MCP tool and verify disk files are NOT deleted
+    const mcpResponses = env.callMcp([
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "unregister_project",
+          arguments: { projectId: projMcpId }
+        }
+      }
+    ]);
+    assert.equal(mcpResponses.length, 1);
+    const toolPayload = JSON.parse(mcpResponses[0].result.content[0].text);
+    assert.equal(toolPayload.ok, true);
+    assert.equal(toolPayload.unregistered.projectId, projMcpId);
+    assert.equal(fs.existsSync(path.join(wsMcp, ".agy-project", "config.json")), true, "unregister must not delete files on disk");
+    assert.equal(
+      db.listProjects({ includeArchived: true }).projects.some((p) => p.projectId === projMcpId),
+      false
+    );
+  });
 });

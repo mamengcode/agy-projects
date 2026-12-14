@@ -227,6 +227,17 @@ const TOOLS = [
     }
   },
   {
+    name: "unregister_project",
+    description: "Remove a registered AGY Project from projects_registry.json and prune its boundConversations without deleting any files on disk.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string" },
+        workspacePath: { type: "string" }
+      }
+    }
+  },
+  {
     name: "update_project_lifecycle",
     description: "Transition project status ('active', 'paused', 'archived'), toggle starred pin, or update goal/instructions/modelOverrides.",
     inputSchema: {
@@ -762,6 +773,15 @@ async function executeTool(name, args = {}) {
 
     case "list_projects": {
       return db.listProjects({ includeArchived: Boolean(args.includeArchived) });
+    }
+
+    case "unregister_project": {
+      const out = db.unregisterProject({
+        projectId: args.projectId || null,
+        workspacePath: args.workspacePath || null
+      });
+      notifySidecar(out.unregistered?.workspacePath || undefined, { cancelHeadless: true });
+      return out;
     }
 
     case "update_project_lifecycle": {

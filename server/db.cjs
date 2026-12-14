@@ -51,6 +51,37 @@ function isMutatingRole(role) {
   return norm === "implementer" || norm === "pr-fixer";
 }
 
+const SWARM_NAME_PR_FIXER_RE = /(?:^|[-_])(?:pr[-_]?fix(?:er)?|prfix)(?:$|[-_])/i;
+const SWARM_NAME_IMPL_RE = /(?:^|[-_])(impl|implementer|fixer|fix|builder|author|committer)(?:$|[-_])/i;
+const SWARM_NAME_VERIFIER_RE = /(?:^|[-_])(verifier|verify|verif|reviewer|review|auditor|audit|tester|qa)(?:$|[-_])|^ver(?:$|[-_])/i;
+const SWARM_NAME_EXPLORER_RE = /(?:^|[-_])(explorer|explore|expl|researcher|research|specs|investigator)(?:$|[-_])/i;
+const SWARM_BRIEF_ROLE_RE = /\brole\s*:\s*(?:project-)?(explorer|verifier|pr[-_]?fixer|implementer)\b/i;
+const SWARM_BRIEF_READONLY_RE =
+  /(?:^|[\n.!?])\s*(?:you\s+are\b[^\n.!?]{0,80}\bread[-_]?only\b|strictly\s+read[-_]?only\b|perform\s+a\s+read[-_]?only\b)|\b(?:role|mode|access|permissions?)\s*[:=]\s*read[-_]?only\b|\bread[-_]?only\s+(?:worker|agent|auditor|reviewer|verifier|explorer|researcher|inspection|audit|review|scan|research|diagnostics)\b/i;
+
+function inferSwarmRole(name, brief = "") {
+  const n = String(name || "").trim();
+  if (n) {
+    if (SWARM_NAME_PR_FIXER_RE.test(n)) return "pr-fixer";
+    if (SWARM_NAME_IMPL_RE.test(n)) return "implementer";
+    if (SWARM_NAME_VERIFIER_RE.test(n)) return "verifier";
+    if (SWARM_NAME_EXPLORER_RE.test(n)) return "explorer";
+  }
+
+  const b = String(brief || "");
+  if (b) {
+    const roleMatch = SWARM_BRIEF_ROLE_RE.exec(b);
+    if (roleMatch) {
+      return normalizeRole(roleMatch[1]);
+    }
+    if (SWARM_BRIEF_READONLY_RE.test(b)) {
+      return "explorer";
+    }
+  }
+
+  return "implementer";
+}
+
 function normalizeExplicitModel(val) {
   const trimmed = typeof val === "string" ? val.trim() : "";
   if (!trimmed || trimmed === "inherit") return null;
@@ -298,6 +329,11 @@ function getPluginRootDir() {
 
 function getSharedDataDir() {
   const custom = process.env.AGY_PROJECTS_DATA_DIR?.trim();
+  if (process.env.NODE_TEST_CONTEXT && !custom) {
+    throw new Error(
+      "Refusing to resolve live AGY_PROJECTS_DATA_DIR inside NODE_TEST_CONTEXT when AGY_PROJECTS_DATA_DIR is missing or empty."
+    );
+  }
   const dir = custom
     ? path.resolve(custom)
     : path.join(getAppDataDir(), "plugin_data", "agy-projects");
@@ -673,6 +709,66 @@ function selectProject({ projectId = null, workspacePath = null, bindCoordinator
   };
 }
 
+function unregisterProject({ projectId = null, workspacePath = null } = {}) {
+  const pid = projectId ? String(projectId).trim() : null;
+  const rawWs = workspacePath ? String(workspacePath).trim() : null;
+  const normWs = rawWs ? path.resolve(rawWs) : null;
+  if (!pid && !normWs) {
+    const err = new Error("projectId or workspacePath is required to unregister a project.");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let removed = null;
+  let prunedBindings = 0;
+  let clearedActiveProjectId = false;
+
+  const nextReg = updateRegistry((reg) => {
+    const idx = reg.projects.findIndex((p) => {
+      if (!p) return false;
+      if (pid && p.projectId === pid) return true;
+      if (normWs && p.workspacePath && path.resolve(p.workspacePath) === normWs) return true;
+      return false;
+    });
+    if (idx === -1) {
+      const err = new Error("Matching project not found in registry.");
+      err.statusCode = 404;
+      throw err;
+    }
+    removed = reg.projects[idx];
+    reg.projects.splice(idx, 1);
+
+    const removedPid = removed.projectId || null;
+    const removedWs = removed.workspacePath ? path.resolve(removed.workspacePath) : null;
+
+    if (reg.activeProjectId && removedPid && reg.activeProjectId === removedPid) {
+      reg.activeProjectId = null;
+      clearedActiveProjectId = true;
+    }
+
+    if (isPlainObject(reg.boundConversations)) {
+      for (const [cid, entry] of Object.entries(reg.boundConversations)) {
+        if (!entry || typeof entry !== "object") continue;
+        const entryWs = entry.workspacePath ? path.resolve(entry.workspacePath) : null;
+        const matchPid = Boolean(removedPid && entry.projectId && entry.projectId === removedPid);
+        const matchWs = Boolean(removedWs && entryWs && entryWs === removedWs);
+        if (matchPid || matchWs) {
+          delete reg.boundConversations[cid];
+          prunedBindings++;
+        }
+      }
+    }
+  });
+
+  return {
+    ok: true,
+    unregistered: removed,
+    prunedBindings,
+    clearedActiveProjectId,
+    activeProjectId: nextReg.activeProjectId
+  };
+}
+
 function listProjects({ includeArchived = false } = {}) {
   const reg = loadRegistry();
   const filtered = includeArchived
@@ -680,6 +776,7 @@ function listProjects({ includeArchived = false } = {}) {
     : reg.projects.filter((p) => p.status !== "archived");
 
   const enriched = filtered.map((p) => {
+    const workspaceExists = Boolean(p.workspacePath && fs.existsSync(p.workspacePath));
     let activeThreadCount = 0;
     let openPrCount = 0;
     if (p.workspacePath && hasProjectInitialized(p.workspacePath)) {
@@ -699,6 +796,7 @@ function listProjects({ includeArchived = false } = {}) {
     }
     return {
       ...p,
+      workspaceExists,
       activeThreadCount,
       openPrCount,
       isActive: p.projectId === reg.activeProjectId
@@ -6992,6 +7090,7 @@ module.exports = {
   parseDispatchMarker,
   normalizeRole,
   isMutatingRole,
+  inferSwarmRole,
   normalizeExplicitModel,
   getRoleModelOverride,
   resolveConfiguredThreadModel,
@@ -7017,6 +7116,7 @@ module.exports = {
   withRegistryLock,
   updateRegistry,
   selectProject,
+  unregisterProject,
   hasRegistryBoundMapOnDisk,
   syncConversationBinding,
   removeConversationBinding,

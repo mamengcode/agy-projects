@@ -604,4 +604,120 @@ test("Hook router guards (AT-01..AT-05, SessionStart, PreInvocation, PreToolUse,
     });
     assert.deepEqual(steadyInv, {});
   });
+
+  await t.test("P0-2: unified inferSwarmRole, PostToolUse role persistence, and Read-Only Role Guard on edit_file/write_file", () => {
+    // 1. Unified inferSwarmRole cases
+    assert.equal(db.inferSwarmRole("dev-verifier", "Verify everything"), "verifier");
+    assert.equal(db.inferSwarmRole("repo-bind-tester", "Run diagnostics"), "verifier");
+    assert.equal(db.inferSwarmRole("opus-reviewer", "Review PR"), "verifier");
+    assert.equal(db.inferSwarmRole("usage-auditor", "Audit usage"), "verifier");
+    assert.equal(db.inferSwarmRole("grand-fir-specs", "Lookup docs"), "explorer");
+    assert.equal(db.inferSwarmRole("expl-scan", "Explore files."), "explorer");
+    assert.equal(db.inferSwarmRole("pr-fixer-1", "Fix CI"), "pr-fixer");
+    assert.equal(db.inferSwarmRole("p0-audit-fixer", "Fix P0 findings from usage audit"), "implementer");
+    assert.equal(db.inferSwarmRole("review-fixer", "Address review findings"), "implementer");
+    assert.equal(
+      db.inferSwarmRole("p0-worker", "Implement P0-2 Read-Only Role Guard on edit_file and write_file."),
+      "implementer"
+    );
+    assert.equal(
+      db.inferSwarmRole("p2-worker", "Implement feature with a review loop before posting [done]."),
+      "implementer"
+    );
+    assert.equal(db.inferSwarmRole("worker-1", "Role: project-verifier\nCheck build."), "verifier");
+    assert.equal(db.inferSwarmRole("worker-2", "Perform a read-only inspection of config."), "explorer");
+
+    // 2. PostToolUse swarm add persists hyphenated reviewer/specs roles instead of defaulting to implementer
+    const wsP02 = env.makeWorkspace("p02-readonly-ws");
+    const coordP02 = "11111111-1111-4111-8111-111111111111";
+    db.createProject({
+      name: "P02 Readonly Guard",
+      workspacePath: wsP02,
+      coordinatorConversationId: coordP02
+    });
+    const swarmDirP02 = path.join(env.appData, "brain", coordP02, ".system_generated", "swarm");
+    fs.mkdirSync(swarmDirP02, { recursive: true });
+    const revConv = "22222222-2222-4222-8222-222222222222";
+    const specsConv = "33333333-3333-4333-8333-333333333333";
+    fs.writeFileSync(
+      path.join(swarmDirP02, "members.json"),
+      JSON.stringify({
+        members: {
+          "opus-reviewer": { role: "worker", conversation_id: revConv, phase: "WORKING" },
+          "grand-fir-specs": { role: "worker", conversation_id: specsConv, phase: "WORKING" }
+        }
+      })
+    );
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordP02,
+      workspacePaths: [wsP02],
+      toolCall: { name: "swarm", args: { action: "add", name: "opus-reviewer", brief: "Review code" } }
+    });
+    env.callHook({
+      hookEventName: "PostToolUse",
+      conversationId: coordP02,
+      workspacePaths: [wsP02],
+      toolCall: { name: "swarm", args: { action: "add", name: "grand-fir-specs", brief: "Research APIs" } }
+    });
+    const sqlP02 = db.openProjectDb(wsP02);
+    const revRow = sqlP02.prepare("SELECT role FROM threads WHERE conversation_id = ?").get(revConv);
+    const specsRow = sqlP02.prepare("SELECT role FROM threads WHERE conversation_id = ?").get(specsConv);
+    assert.equal(revRow?.role, "verifier");
+    assert.equal(specsRow?.role, "explorer");
+
+    // 3. Read-Only Role Guard blocks verifier/explorer edit_file & write_file outside artifacts, brain, and .agy-project/library/outputs/
+    const revArtDir = path.join(env.appData, "brain", revConv, ".system_generated", "artifacts");
+    const revBrainFile = path.join(env.appData, "brain", revConv, "scratch.md");
+    fs.mkdirSync(revArtDir, { recursive: true });
+
+    const denySrcEdit = env.callHook({
+      hookEventName: "PreToolUse",
+      conversationId: revConv,
+      workspacePaths: [wsP02],
+      artifactDirectoryPath: revArtDir,
+      toolCall: { name: "edit_file", args: { Path: path.join(wsP02, "src", "app.js"), Target: "a", Replacement: "b" } }
+    });
+    assert.equal(denySrcEdit.decision, "deny");
+    assert.match(denySrcEdit.reason, /Read-Only Role Guard/);
+
+    const denyMetaWrite = env.callHook({
+      hookEventName: "PreToolUse",
+      conversationId: specsConv,
+      workspacePaths: [wsP02],
+      toolCall: { name: "write_file", args: { Path: path.join(wsP02, ".agy-project", "config.json"), Content: "{}" } }
+    });
+    assert.equal(denyMetaWrite.decision, "deny");
+    assert.match(denyMetaWrite.reason, /Read-Only Role Guard/);
+
+    const allowArtifactWrite = env.callHook({
+      hookEventName: "PreToolUse",
+      conversationId: revConv,
+      workspacePaths: [wsP02],
+      artifactDirectoryPath: revArtDir,
+      toolCall: { name: "write_file", args: { Path: path.join(revArtDir, "review.md"), Content: "# Review" } }
+    });
+    assert.equal(allowArtifactWrite.decision, "allow");
+
+    const allowBrainEdit = env.callHook({
+      hookEventName: "PreToolUse",
+      conversationId: revConv,
+      workspacePaths: [wsP02],
+      artifactDirectoryPath: revArtDir,
+      toolCall: { name: "edit_file", args: { Path: revBrainFile, Target: "a", Replacement: "b" } }
+    });
+    assert.equal(allowBrainEdit.decision, "allow");
+
+    const allowOutputsWrite = env.callHook({
+      hookEventName: "PreToolUse",
+      conversationId: revConv,
+      workspacePaths: [wsP02],
+      artifactDirectoryPath: revArtDir,
+      toolCall: {
+        name: "write_file",
+        args: { Path: path.join(wsP02, ".agy-project", "library", "outputs", "audit_report.md"), Content: "# Report" }
+      }
+    });
+    assert.equal(allowOutputsWrite.decision, "allow");
+  });
 });

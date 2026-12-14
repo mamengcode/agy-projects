@@ -1058,14 +1058,6 @@ function extractBlockedQuestion(text) {
   return q || oneLine(text, 240) || "Worker requested input.";
 }
 
-function inferSwarmRole(name, briefText = "") {
-  const hay = `${name} ${briefText}`.toLowerCase();
-  if (/\bpr[-_\s]?fix/.test(hay)) return "pr-fixer";
-  if (/\b(verif|review|audit|qa)\b/.test(hay)) return "verifier";
-  if (/\b(explor|research|map|read-only|readonly)\b/.test(hay)) return "explorer";
-  return "implementer";
-}
-
 function matchesSwarmTargetName(targetName, memberName) {
   if (!targetName || !memberName) return false;
   const re = new RegExp(`^${escapeRegExp(String(targetName))}(?:-\\d+)?$`, "i");
@@ -1519,7 +1511,7 @@ function syncSwarmIntoProjectDb(workspacePath, opts = {}) {
       if (!row) {
         const adHocId = `swarm-${dbMod.sha256Hex(`${coordId}:${m.name}`).slice(0, 8)}`;
         const briefMsg = findAnyBriefTextForMember(swarmState.messages, m.name);
-        const initialRole = inferSwarmRole(m.name, briefMsg);
+        const initialRole = dbMod.inferSwarmRole(m.name, briefMsg);
         const initialBucket =
           m.status === "killed"
             ? "resolved"

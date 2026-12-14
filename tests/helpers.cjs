@@ -44,6 +44,17 @@ function createTestEnv(prefix = "agy-test-") {
     "ANTIGRAVITY_PROJECT_ID"
   ];
   const savedProcessEnv = new Map();
+  const disposedDir = path.join(tmpRoot, "__disposed__");
+  const PINNED_DISPOSED_ENV_KEYS = ["AGY_PROJECTS_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR"];
+
+  function pinDisposedEnv() {
+    for (const key of PINNED_DISPOSED_ENV_KEYS) {
+      const cur = process.env[key]?.trim();
+      if (!cur || cur === sharedData || cur === appData) {
+        process.env[key] = disposedDir;
+      }
+    }
+  }
 
   function childEnv(extra = {}) {
     const env = {
@@ -62,15 +73,22 @@ function createTestEnv(prefix = "agy-test-") {
     return env;
   }
 
-  function restoreProcessEnv() {
+  function restoreProcessEnv({ pinDisposed = false } = {}) {
     for (const [key, prev] of savedProcessEnv.entries()) {
       if (prev === undefined) {
-        delete process.env[key];
+        if (pinDisposed && PINNED_DISPOSED_ENV_KEYS.includes(key)) {
+          process.env[key] = disposedDir;
+        } else {
+          delete process.env[key];
+        }
       } else {
         process.env[key] = prev;
       }
     }
     savedProcessEnv.clear();
+    if (pinDisposed) {
+      pinDisposedEnv();
+    }
   }
 
   function applyProcessEnv() {
@@ -136,6 +154,10 @@ function createTestEnv(prefix = "agy-test-") {
 
   async function startDaemon(extraEnv = {}) {
     const token = extraEnv.ANTIGRAVITY_SIDECAR_UI_TOKEN || "test-sidecar-token-abcdef";
+    const infoPath = path.join(extraEnv.AGY_PROJECTS_DATA_DIR || sharedData, "server_info.json");
+    try {
+      fs.rmSync(infoPath, { force: true });
+    } catch {}
     const proc = spawn(process.execPath, [path.join(REPO_ROOT, "sidecars", "project_hub", "daemon.cjs")], {
       env: childEnv({
         ANTIGRAVITY_SIDECAR_WEB_PORT: "0",
@@ -146,7 +168,6 @@ function createTestEnv(prefix = "agy-test-") {
     });
     childProcs.add(proc);
 
-    const infoPath = path.join(sharedData, "server_info.json");
     let info = null;
     for (let i = 0; i < 60; i++) {
       if (proc.exitCode !== null) {
@@ -155,7 +176,7 @@ function createTestEnv(prefix = "agy-test-") {
       if (fs.existsSync(infoPath)) {
         try {
           const parsed = JSON.parse(fs.readFileSync(infoPath, "utf8"));
-          if (parsed && parsed.port) {
+          if (parsed && parsed.port && (!parsed.pid || parsed.pid === proc.pid)) {
             info = parsed;
             break;
           }
@@ -233,7 +254,7 @@ function createTestEnv(prefix = "agy-test-") {
   }
 
   async function cleanup() {
-    restoreProcessEnv();
+    restoreProcessEnv({ pinDisposed: true });
     for (const proc of Array.from(childProcs)) {
       childProcs.delete(proc);
       if (proc.exitCode === null) {

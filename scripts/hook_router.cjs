@@ -714,20 +714,6 @@ function escapeRegExp(str) {
   return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function inferRoleFromSwarmArgs(name, brief) {
-  const n = String(name || "").toLowerCase();
-  if (/^(?:expl-|explorer\b|research|investigat)/.test(n)) return "explorer";
-  if (/^(?:ver-|verifier\b|review|test|audit|qa\b)/.test(n)) return "verifier";
-  if (/^(?:pr-|pr-fixer\b|pr_fixer\b)/.test(n)) return "pr-fixer";
-  if (/^(?:impl-|implementer\b|builder|author)/.test(n)) return "implementer";
-  const b = String(brief || "").toLowerCase();
-  if (/\brole:\s*(?:project-)?explorer\b/.test(b)) return "explorer";
-  if (/\brole:\s*(?:project-)?verifier\b/.test(b)) return "verifier";
-  if (/\brole:\s*(?:project-)?pr[-_]?fixer\b/.test(b)) return "pr-fixer";
-  if (/\brole:\s*(?:project-)?implementer\b/.test(b)) return "implementer";
-  return "implementer";
-}
-
 function readSwarmMembersMap(appDataDir, coordId) {
   const swarmDir = coordId ? db.getSwarmDir(appDataDir, coordId) : null;
   if (!swarmDir) return { swarmDir: null, members: {} };
@@ -1046,7 +1032,7 @@ function main() {
         ? dispatchPayloadRole
         : targetThread?.role
           ? db.normalizeRole(targetThread.role)
-          : inferRoleFromSwarmArgs(targetName, args.brief);
+          : db.inferSwarmRole(targetName, args.brief);
 
       const overwrite = {};
       const isWorkerAdHocHelper = role === "worker" && !parsedMarker;
@@ -1231,8 +1217,10 @@ function main() {
       const targetPath = args.Path || args.TargetFile || "";
       if (targetPath) {
         const projectDir = db.getProjectDir(workspacePath);
+        const outputsDir = path.join(projectDir, "library", "outputs");
         const inProjectMeta = isInsideDir(targetPath, projectDir);
-        const inArtifacts = input.artifactDirectoryPath && isInsideDir(targetPath, input.artifactDirectoryPath);
+        const inOutputs = isInsideDir(targetPath, outputsDir);
+        const inArtifacts = Boolean(input.artifactDirectoryPath && isInsideDir(targetPath, input.artifactDirectoryPath));
         const convBrainDir =
           db.STRICT_UUID_CONV_RE && db.STRICT_UUID_CONV_RE.test(conversationId)
             ? path.join(db.getAppDataDir(), "brain", conversationId)
@@ -1246,6 +1234,16 @@ function main() {
             reason:
               'Coordinator Separation Guard: Coordinator sessions manage specs, memory, and orchestration, and must delegate application source edits to an isolated Worker Thread via swarm{action:"add", ...}.'
           });
+        }
+
+        // Read-Only Role Guard: explorer/verifier workers cannot edit/write files outside artifacts or .agy-project/library/outputs/
+        if (role === "worker" && thread && !db.isMutatingRole(thread.role)) {
+          if (!inArtifacts && !inCoordBrain && !inOutputs) {
+            return sendJson({
+              decision: "deny",
+              reason: `Read-Only Role Guard: ${db.normalizeRole(thread.role)} threads cannot edit or write files outside artifacts, conversation brain, or .agy-project/library/outputs/.`
+            });
+          }
         }
 
         // Project Sandbox Mode: restrict file edits/writes strictly to project workspace, worktrees, bound repos, and artifacts
@@ -1437,7 +1435,7 @@ function main() {
                     }
                     if (!targetRow) {
                       const adHocId = `swarm-${db.sha256Hex(`${coordId}:${mName}`).slice(0, 8)}`;
-                      const inferredRole = inferRoleFromSwarmArgs(mName, args.brief);
+                      const inferredRole = db.inferSwarmRole(mName, args.brief);
                       sql.prepare(`
                         INSERT INTO threads (
                           thread_id, title, description, role, ui_bucket, server_status,

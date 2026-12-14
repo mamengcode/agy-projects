@@ -65,7 +65,7 @@ function safeInlineJson(val) {
     .replace(/\u2029/g, "\\u2029");
 }
 
-const MAX_SSE_CLIENTS = 4;
+const MAX_SSE_CLIENTS = 8;
 const SSE_EVICT_RETRY_MS = 30000;
 const sseClients = new Set();
 
@@ -1985,6 +1985,27 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, db.buildFullWorkspaceSnapshot(sel.workspacePath));
       } catch {
         return sendJson(res, 404, { error: "Project not found" });
+      }
+    }
+
+    if (pathname === "/api/projects/unregister") {
+      const projectId = body.projectId ? String(body.projectId).trim() : null;
+      const workspacePath = body.workspacePath ? String(body.workspacePath).trim() : null;
+      if (!projectId && !workspacePath) {
+        return sendJson(res, 400, { error: "projectId or workspacePath is required" });
+      }
+      try {
+        const out = db.unregisterProject({ projectId, workspacePath });
+        if (out.unregistered?.workspacePath) {
+          cancelHeadlessTasksForWorkspace(out.unregistered.workspacePath);
+        }
+        broadcastSnapshot(undefined);
+        return sendJson(res, 200, {
+          ...out,
+          ...db.listProjects({ includeArchived: true })
+        });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 404, { error: err?.message || "Project not found" });
       }
     }
 
