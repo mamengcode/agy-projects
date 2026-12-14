@@ -162,13 +162,39 @@ function callConversationService(method, payload = {}, opts = {}) {
   });
 }
 
+function isInternalAgyProjectId(candidatePid, cwd = null) {
+  const pid = typeof candidatePid === "string" ? candidatePid.trim() : "";
+  if (!pid) return false;
+  try {
+    if (cwd && db.hasProjectInitialized(cwd)) {
+      const localCfg = db.loadProjectConfig(cwd);
+      if (localCfg?.projectId && String(localCfg.projectId).trim() === pid) {
+        return true;
+      }
+    }
+  } catch {}
+  try {
+    const reg = db.loadRegistry();
+    if (
+      Array.isArray(reg?.projects) &&
+      reg.projects.some((p) => p && String(p.projectId || "").trim() === pid)
+    ) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 async function createConversationViaService(
   { title = null, projectId = null, environmentId = null, model = null, tags = null, prompt = null } = {},
   opts = {}
 ) {
   const payload = {};
   if (typeof title === "string" && title.trim()) payload.title = title.trim();
-  if (typeof projectId === "string" && projectId.trim()) payload.projectId = projectId.trim();
+  const trimmedPid = typeof projectId === "string" ? projectId.trim() : "";
+  if (trimmedPid && !isInternalAgyProjectId(trimmedPid, opts?.cwd || null)) {
+    payload.projectId = trimmedPid;
+  }
   if (typeof environmentId === "string" && environmentId.trim()) payload.environmentId = environmentId.trim();
   if (typeof model === "string" && model.trim()) payload.model = model.trim();
   if (Array.isArray(tags) && tags.length > 0) {
@@ -282,9 +308,13 @@ function resolveCoordinatorModelArg(cfg) {
 function runAgentApi(args, opts = {}) {
   const safeOpts = opts && typeof opts === "object" && !Array.isArray(opts) ? opts : {};
   const explicitPid = typeof safeOpts.projectId === "string" ? safeOpts.projectId.trim() : "";
+  const effectiveCwd = safeOpts.cwd ? path.resolve(safeOpts.cwd) : null;
   return new Promise((resolve) => {
     const env = { ...process.env };
-    if (explicitPid) {
+    if (env.ANTIGRAVITY_PROJECT_ID && isInternalAgyProjectId(env.ANTIGRAVITY_PROJECT_ID, effectiveCwd)) {
+      delete env.ANTIGRAVITY_PROJECT_ID;
+    }
+    if (explicitPid && !isInternalAgyProjectId(explicitPid, effectiveCwd)) {
       env.ANTIGRAVITY_PROJECT_ID = explicitPid;
     }
     const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
@@ -297,7 +327,7 @@ function runAgentApi(args, opts = {}) {
       env,
       timeout: timeoutMs
     };
-    if (safeOpts.cwd) execOpts.cwd = path.resolve(safeOpts.cwd);
+    if (effectiveCwd) execOpts.cwd = effectiveCwd;
     execFile(file, execArgs, execOpts, (err, stdout, stderr) => {
       if (err) {
         const spawnFailed = err.code === "ENOENT" || err.code === "EACCES";
@@ -359,19 +389,22 @@ function runAgentApi(args, opts = {}) {
   });
 }
 
-async function resolveHostProjectId({ explicitHostProjectId = null, hostConversationId = null, timeoutMs = 1500 } = {}) {
+async function resolveHostProjectId({ explicitHostProjectId = null, hostConversationId = null, cwd = null, timeoutMs = 1500 } = {}) {
   const explicit = typeof explicitHostProjectId === "string" ? explicitHostProjectId.trim() : "";
-  if (explicit) return explicit;
+  if (explicit && !isInternalAgyProjectId(explicit, cwd)) return explicit;
 
   const envPid = typeof process.env.ANTIGRAVITY_PROJECT_ID === "string" ? process.env.ANTIGRAVITY_PROJECT_ID.trim() : "";
-  if (envPid) return envPid;
+  if (envPid && !isInternalAgyProjectId(envPid, cwd)) return envPid;
 
   const cid = typeof hostConversationId === "string" ? hostConversationId.trim() : "";
   if (!cid || !db.VALID_CONV_ID_RE.test(cid)) return null;
-  if (hostProjectIdCache.has(cid)) return hostProjectIdCache.get(cid);
+  if (hostProjectIdCache.has(cid)) {
+    const cached = hostProjectIdCache.get(cid);
+    return cached && !isInternalAgyProjectId(cached, cwd) ? cached : null;
+  }
 
   try {
-    const res = await runAgentApi(["get-conversation-metadata", cid], { timeoutMs });
+    const res = await runAgentApi(["get-conversation-metadata", cid], { timeoutMs, ...(cwd ? { cwd } : {}) });
     const meta =
       res?.response?.conversationMetadata?.metadata ||
       res?.response?.conversation_metadata?.metadata ||
@@ -381,7 +414,7 @@ async function resolveHostProjectId({ explicitHostProjectId = null, hostConversa
       null;
     const rawPid = meta?.projectId || meta?.project_id || "";
     const pid = typeof rawPid === "string" ? rawPid.trim() : "";
-    if (pid) {
+    if (pid && !isInternalAgyProjectId(pid, cwd)) {
       hostProjectIdCache.set(cid, pid);
       return pid;
     }
@@ -523,7 +556,7 @@ async function ensureCoordinatorBound(
   workspacePath,
   { autoSpawn = true, hostProjectId = null, hostConversationId = null, onBound = null } = {}
 ) {
-  const absWs = path.resolve(workspacePath);
+  const absWs = db.resolveRealPathWithAncestor(workspacePath);
   const preCfg = db.loadProjectConfig(absWs);
   if (!preCfg) throw new Error("Project config not found.");
   if (preCfg.status !== "active") {
@@ -588,6 +621,7 @@ async function ensureCoordinatorBound(
       const effectiveHostProjectId = await resolveHostProjectId({
         explicitHostProjectId: hostProjectId,
         hostConversationId,
+        cwd: absWs,
         timeoutMs: 1500
       });
 
@@ -660,6 +694,7 @@ async function ensureCoordinatorBound(
 }
 
 module.exports = {
+  isInternalAgyProjectId,
   extractNewConversationId,
   getConversationServiceStatus,
   callConversationService,

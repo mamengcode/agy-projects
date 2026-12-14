@@ -33,11 +33,18 @@ test("MCP JSON-RPC protocol, tool schemas (GAP-01, GAP-05), and tool round-trips
     assert.equal(replies.find((r) => r.id === 6).error.code, -32601);
 
     const tools = replies.find((r) => r.id === 3).result.tools;
-    assert.equal(tools.length, 23);
+    assert.equal(tools.length, 24);
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
 
-    // GAP-01 tools present
-    for (const reqTool of ["claim_hub_dispatch", "fail_hub_dispatch", "get_dispatch_context", "propose_threads", "register_thread"]) {
+    // GAP-01 & P0-1 tools present
+    for (const reqTool of [
+      "claim_hub_dispatch",
+      "fail_hub_dispatch",
+      "get_dispatch_context",
+      "propose_threads",
+      "register_thread",
+      "unregister_project"
+    ]) {
       assert.ok(byName.has(reqTool), `missing tool ${reqTool}`);
     }
 
@@ -53,10 +60,11 @@ test("MCP JSON-RPC protocol, tool schemas (GAP-01, GAP-05), and tool round-trips
     const usProps = byName.get("upsert_schedule").inputSchema.properties;
     assert.ok(usProps.workspaceMode.enum.includes("worktree"));
 
-    // GAP-05 fields in ingest_library_item
+    // GAP-05 & P1-3 fields in ingest_library_item
     const iliProps = byName.get("ingest_library_item").inputSchema.properties;
     assert.equal(iliProps.allowLargeLocal.type, "boolean");
     assert.equal(iliProps.syncEmbeddings.type, "boolean");
+    assert.equal(iliProps.overwriteExisting.type, "boolean");
     assert.ok(iliProps.sourceType.enum.includes("coordinator_artifact"));
 
     // Coordinator auto-spawn flags in create_project
@@ -547,11 +555,11 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
         await daemon.stop();
       }
 
-      // 3. Reachable daemon returning 502 (AGY_AGENTAPI_TIMEOUT_MS=200) must NOT fall back to duplicate spawn in MCP
+      // 3. Reachable daemon returning 502 (AGY_AGENTAPI_TIMEOUT_MS=350) must NOT fall back to duplicate spawn in MCP
       const sleepFakePath = path.join(subEnv.tmpRoot, "sleep-agentapi");
       fs.writeFileSync(
         sleepFakePath,
-        "#!/usr/bin/env node\nsetTimeout(() => console.log(JSON.stringify({ ok: true, conversationId: 'conv-late' })), 1500);\n",
+        "#!/usr/bin/env node\nsetTimeout(() => console.log(JSON.stringify({ ok: true, conversationId: 'conv-late' })), 2500);\n",
         { mode: 0o755 }
       );
       const mcpCallsPath = path.join(subEnv.tmpRoot, "mcp-dup-calls.txt");
@@ -563,7 +571,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
       );
       const daemon502 = await subEnv.startDaemon({
         ANTIGRAVITY_AGENTAPI_EXE: sleepFakePath,
-        AGY_AGENTAPI_TIMEOUT_MS: "200"
+        AGY_AGENTAPI_TIMEOUT_MS: "350"
       });
       try {
         const ws502 = subEnv.makeWorkspace("mcp-daemon-502");
@@ -591,10 +599,13 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
       // 4. Raw socket ETIMEDOUT against slow sidecar must NOT fall back to duplicate spawn in MCP
       const slowServer = http.createServer((req, res) => {
         if (req.url === "/api/coordinator/ensure") {
-          setTimeout(() => {
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: true }));
-          }, 600);
+          const tmr = setTimeout(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: true }));
+            }
+          }, 1800);
+          tmr.unref?.();
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -620,7 +631,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
           ],
           {
             ANTIGRAVITY_AGENTAPI_EXE: mcpDupAgentPath,
-            AGY_SIDECAR_ENSURE_TIMEOUT_MS: "150"
+            AGY_SIDECAR_ENSURE_TIMEOUT_MS: "350"
           }
         );
         const toutRes = JSON.parse(rTout[0].result.content[0].text);
@@ -630,6 +641,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
         assert.equal(toutRes.timedOut, true);
         assert.equal(fs.existsSync(mcpCallsPath), false, "MCP must NOT fall back to direct spawn on socket ETIMEDOUT");
       } finally {
+        slowServer.closeAllConnections?.();
         await new Promise((resolve) => slowServer.close(resolve));
       }
 
@@ -693,6 +705,207 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-daemon-" + n, cwd: 
       }
     } finally {
       await subEnv.cleanup();
+    }
+  });
+
+  await t.test("P2-1 & P1-3: compact get_project_overview MCP projection and ingest_library_item overwriteExisting", () => {
+    const restoreEnv = env.applyProcessEnv();
+    try {
+      const db = require("../server/db.cjs");
+      const wsCompact = env.makeWorkspace("mcp-compact-overview");
+    db.createProject({
+      name: "Compact Overview Proj",
+      workspacePath: wsCompact,
+      coordinatorConversationId: "coord-compact-1"
+    });
+
+    // Seed 4 large memory topics (~4 KB each)
+    for (let i = 1; i <= 4; i++) {
+      db.upsertMemoryTopic(wsCompact, {
+        topicSlug: `big-topic-${i}`,
+        title: `Big Topic ${i}`,
+        markdownBody: `Detailed architecture section ${i}.\n\n` + "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(75),
+        indexSummaryLine: `Summary for topic ${i}`
+      });
+    }
+
+    // Seed 8 resolved threads with 25 telemetry events each + 2 active threads with 15 telemetry events each
+    for (let i = 1; i <= 8; i++) {
+      const tid = `t-res-${i}`;
+      db.registerThread(wsCompact, {
+        threadId: tid,
+        title: `Resolved Task ${i}`,
+        role: "implementer",
+        conversationId: `conv-res-${i}`
+      });
+      for (let ev = 0; ev < 25; ev++) {
+        db.updateThreadState(wsCompact, {
+          threadId: tid,
+          telemetryEvent: { type: "tool_call", tool: `tool_${ev}` }
+        });
+      }
+      db.updateThreadState(wsCompact, {
+        threadId: tid,
+        uiBucket: "resolved",
+        summary: `Completed resolved task ${i}`
+      });
+    }
+    for (let i = 1; i <= 2; i++) {
+      const tid = `t-act-${i}`;
+      db.registerThread(wsCompact, {
+        threadId: tid,
+        title: `Active Task ${i}`,
+        description: "X".repeat(1200),
+        role: "implementer",
+        conversationId: `conv-act-${i}`,
+        ownedGlobs: [`src/mod${i}/**`]
+      });
+      for (let ev = 0; ev < 15; ev++) {
+        db.updateThreadState(wsCompact, {
+          threadId: tid,
+          telemetryEvent: { type: "tool_call", tool: `active_tool_${ev}` }
+        });
+      }
+    }
+
+    // Seed an oversized 6,000-char wrapup_checkpoint.md
+    const wrapPath = path.join(db.getProjectDir(wsCompact), "state", "wrapup_checkpoint.md");
+    fs.writeFileSync(wrapPath, `# Huge Checkpoint\n\n${"Checkpoint line with details.\n".repeat(220)}`, "utf8");
+
+    // Seed a local file for MCP ingest_library_item update-in-place test
+    const localDataPath = path.join(wsCompact, "schools-data.json");
+    fs.writeFileSync(localDataPath, JSON.stringify({ version: 1, metric: "alpha" }), "utf8");
+
+    const replies1 = env.callMcp([
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_project_overview", arguments: { workspacePath: wsCompact } }
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "ingest_library_item",
+          arguments: { workspacePath: wsCompact, category: "input", sourcePath: localDataPath }
+        }
+      },
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "ingest_library_item",
+          arguments: {
+            workspacePath: wsCompact,
+            category: "output",
+            filename: "walkthrough.md",
+            content: "# Walkthrough v1\nInitial summary.\n"
+          }
+        }
+      }
+    ]);
+
+    const rawOverviewText = replies1.find((r) => r.id === 1).result.content[0].text;
+    const mcpOverview = JSON.parse(rawOverviewText);
+
+    // 1. Compact MCP overview assertions + P2-4 coordinatorHealth telemetry
+    assert.equal(mcpOverview.initialized, true);
+    assert.equal(mcpOverview.compactProjection, true);
+    assert.ok(mcpOverview.coordinatorHealth && typeof mcpOverview.coordinatorHealth === "object");
+    assert.equal(typeof mcpOverview.coordinatorHealth.compactionWarned, "boolean");
+    assert.equal(typeof mcpOverview.coordinatorHealth.invocationCount, "number");
+    assert.equal(typeof mcpOverview.coordinatorHealth.memoryStaleDays, "number");
+    assert.equal(typeof mcpOverview.coordinatorHealth.wrapupRecommended, "boolean");
+    assert.equal(mcpOverview.memory.topicBodiesOmitted, true);
+    assert.equal(mcpOverview.memory.topics.length, 4);
+    for (const topic of mcpOverview.memory.topics) {
+      assert.equal(typeof topic.slug, "string");
+      assert.equal(typeof topic.filename, "string");
+      assert.equal(typeof topic.title, "string");
+      assert.equal(typeof topic.summary, "string");
+      assert.ok(topic.byteSize > 3000, "topic metadata must include byteSize");
+      assert.equal(typeof topic.updatedAt, "string");
+      assert.equal(Object.prototype.hasOwnProperty.call(topic, "content"), false, "compact MCP overview must omit topic markdown content");
+    }
+
+    // 2. Active threads retained with compact telemetry; resolved threads capped to 5 without telemetry
+    assert.equal(mcpOverview.resolvedThreadCount, 8);
+    assert.equal(mcpOverview.resolvedThreadsTruncated, true);
+    const mcpResolved = mcpOverview.threads.filter((th) => th.ui_bucket === "resolved");
+    const mcpNonResolved = mcpOverview.threads.filter((th) => th.ui_bucket !== "resolved");
+    assert.equal(mcpResolved.length, 5, "resolved threads must be capped to latest 5 in compact MCP overview");
+    for (const rt of mcpResolved) {
+      assert.equal(Object.prototype.hasOwnProperty.call(rt, "live_telemetry"), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(rt, "live_telemetry_json"), false);
+    }
+    const mcpActive = mcpNonResolved.filter((th) => th.thread_id.startsWith("t-act-"));
+    assert.equal(mcpActive.length, 2);
+    for (const at of mcpActive) {
+      assert.equal(at.live_telemetry.length, 3, "active thread telemetry capped to latest 3");
+      assert.equal(at.telemetryCount, 15);
+      assert.equal(Object.prototype.hasOwnProperty.call(at, "live_telemetry_json"), false);
+      assert.ok(at.description.length <= 241);
+    }
+
+    // 3. Wrap-up checkpoint truncated cleanly with metadata and stays well within Antigravity's 10 KB inline MCP limit
+    assert.equal(mcpOverview.wrapupCheckpointMeta.truncated, true);
+    assert.ok(mcpOverview.wrapupCheckpointMeta.byteSize > 5000);
+    assert.ok(mcpOverview.wrapupCheckpoint.length < 900);
+
+    // 4. Full UI snapshot (buildFullWorkspaceSnapshot without compactMcp) preserves full topic bodies & all threads
+    const fullUiSnap = db.buildFullWorkspaceSnapshot(wsCompact);
+    const compactBytes = Buffer.byteLength(rawOverviewText, "utf8");
+    const fullBytes = Buffer.byteLength(JSON.stringify(fullUiSnap, null, 2), "utf8");
+    assert.ok(compactBytes < 10240, `Compact MCP overview must stay <10 KB inline limit (got ${compactBytes} bytes)`);
+    assert.ok(compactBytes < fullBytes * 0.35, `Compact MCP overview (${compactBytes}B) should be <35% of full snapshot (${fullBytes}B)`);
+    assert.equal(fullUiSnap.compactProjection, undefined);
+    assert.ok(fullUiSnap.memory.topics.every((tp) => typeof tp.content === "string" && tp.content.length > 3000));
+    assert.equal(fullUiSnap.threads.filter((th) => th.ui_bucket === "resolved").length, 8);
+    assert.ok(fullUiSnap.wrapupCheckpoint.length > 5000);
+
+    // 5. Modify localDataPath and re-ingest via MCP (default update-in-place) + inline overwriteExisting: true
+    const ing1 = JSON.parse(replies1.find((r) => r.id === 2).result.content[0].text);
+    const walk1 = JSON.parse(replies1.find((r) => r.id === 3).result.content[0].text);
+    fs.writeFileSync(localDataPath, JSON.stringify({ version: 2, metric: "beta" }), "utf8");
+
+    const replies2 = env.callMcp([
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "ingest_library_item",
+          arguments: { workspacePath: wsCompact, category: "input", sourcePath: localDataPath }
+        }
+      },
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "ingest_library_item",
+          arguments: {
+            workspacePath: wsCompact,
+            category: "output",
+            filename: "walkthrough.md",
+            content: "# Walkthrough v2\nUpdated summary in place.\n",
+            overwriteExisting: true
+          }
+        }
+      }
+    ]);
+    const ing2 = JSON.parse(replies2.find((r) => r.id === 4).result.content[0].text);
+    const walk2 = JSON.parse(replies2.find((r) => r.id === 5).result.content[0].text);
+    assert.equal(ing2.item.item_id, ing1.item.item_id);
+    assert.equal(ing2.item.rel_path, ing1.item.rel_path);
+    assert.notEqual(ing2.item.sha256, ing1.item.sha256);
+    assert.equal(walk2.item.item_id, walk1.item.item_id);
+    assert.equal(walk2.item.rel_path, "library/outputs/walkthrough.md");
+    } finally {
+      restoreEnv();
     }
   });
 });

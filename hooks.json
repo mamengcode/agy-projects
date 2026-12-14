@@ -29,7 +29,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "invoke_subagent|edit_file|write_file|run_command|swarm|manage_swarm|post_message|swarm_wait",
+        "matcher": "invoke_subagent|edit_file|write_file|run_command|swarm|manage_swarm|post_message|swarm_wait|call_mcp_tool|mcp_tool|upsert_memory|delete_memory|update_project_settings|.*upsert_memory|.*delete_memory|.*update_project_settings",
         "hooks": [
           {
             "type": "command",

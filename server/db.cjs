@@ -40,6 +40,67 @@ function parseDispatchMarker(text) {
   return m ? { threadId: m[1], dispatchId: m[2] } : null;
 }
 
+const EXPLICIT_BRIEF_THREAD_LABEL_RE =
+  /\bthread(?:[\s_-]*id)?[\s`*'"]*[:=][\s`*'"]*(t-[a-zA-Z0-9_-]{4,48})\b/gi;
+const EXPLICIT_BRIEF_THREAD_PAREN_RE =
+  /(?:`\(\s*(t-[a-zA-Z0-9_-]{4,48})\s*\)`|\([\s`*'"]*(t-[a-zA-Z0-9_-]{4,48})\b)/gi;
+
+function extractExplicitBriefThreadIds(text) {
+  if (typeof text !== "string" || !text) return [];
+  const out = [];
+  const seen = new Set();
+  const pushId = (raw) => {
+    const id = String(raw || "").trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  for (const m of text.matchAll(EXPLICIT_BRIEF_THREAD_LABEL_RE)) {
+    pushId(m[1]);
+  }
+  for (const m of text.matchAll(EXPLICIT_BRIEF_THREAD_PAREN_RE)) {
+    pushId(m[1] || m[2]);
+  }
+  return out;
+}
+
+function parseExplicitBriefThreadId(text) {
+  const ids = extractExplicitBriefThreadIds(text);
+  return ids.length > 0 ? ids[0] : null;
+}
+
+function findPlanThreadIdForMember(swarmDir, memberName, workspacePath = null) {
+  const mName = String(memberName || "").trim();
+  if (!mName) return null;
+  const mLower = mName.toLowerCase();
+  const candidates = [];
+  if (swarmDir) candidates.push(path.join(swarmDir, "plan.json"));
+  if (workspacePath) candidates.push(path.join(workspacePath, ".system_generated", "swarm", "plan.json"));
+  for (const planPath of candidates) {
+    const plan = readJsonSafe(planPath, null);
+    if (!plan || !Array.isArray(plan.threads)) continue;
+    const exact = plan.threads.find(
+      (t) =>
+        t &&
+        typeof t.id === "string" &&
+        /^t-[a-zA-Z0-9_-]{4,48}$/i.test(t.id.trim()) &&
+        Array.isArray(t.tasks) &&
+        t.tasks.some((task) => typeof task === "string" && task.trim() === mName)
+    );
+    if (exact) return exact.id.trim();
+    const ci = plan.threads.find(
+      (t) =>
+        t &&
+        typeof t.id === "string" &&
+        /^t-[a-zA-Z0-9_-]{4,48}$/i.test(t.id.trim()) &&
+        Array.isArray(t.tasks) &&
+        t.tasks.some((task) => typeof task === "string" && task.trim().toLowerCase() === mLower)
+    );
+    if (ci) return ci.id.trim();
+  }
+  return null;
+}
+
 function normalizeRole(role) {
   const r = String(role || "explorer").trim().toLowerCase();
   if (!r) return "explorer";
@@ -49,6 +110,37 @@ function normalizeRole(role) {
 function isMutatingRole(role) {
   const norm = normalizeRole(role);
   return norm === "implementer" || norm === "pr-fixer";
+}
+
+const SWARM_NAME_PR_FIXER_RE = /(?:^|[-_])(?:pr[-_]?fix(?:er)?|prfix)(?:$|[-_])/i;
+const SWARM_NAME_IMPL_RE = /(?:^|[-_])(impl|implementer|fixer|fix|builder|author|committer)(?:$|[-_])/i;
+const SWARM_NAME_VERIFIER_RE = /(?:^|[-_])(verifier|verify|verif|reviewer|review|auditor|audit|tester|qa)(?:$|[-_])|^ver(?:$|[-_])/i;
+const SWARM_NAME_EXPLORER_RE = /(?:^|[-_])(explorer|explore|expl|researcher|research|specs|investigator)(?:$|[-_])/i;
+const SWARM_BRIEF_ROLE_RE = /\brole\s*:\s*(?:project-)?(explorer|verifier|pr[-_]?fixer|implementer)\b/i;
+const SWARM_BRIEF_READONLY_RE =
+  /(?:^|[\n.!?])\s*(?:you\s+are\b[^\n.!?]{0,80}\bread[-_]?only\b|strictly\s+read[-_]?only\b|perform\s+a\s+read[-_]?only\b)|\b(?:role|mode|access|permissions?)\s*[:=]\s*read[-_]?only\b|\bread[-_]?only\s+(?:worker|agent|auditor|reviewer|verifier|explorer|researcher|inspection|audit|review|scan|research|diagnostics)\b/i;
+
+function inferSwarmRole(name, brief = "") {
+  const n = String(name || "").trim();
+  if (n) {
+    if (SWARM_NAME_PR_FIXER_RE.test(n)) return "pr-fixer";
+    if (SWARM_NAME_IMPL_RE.test(n)) return "implementer";
+    if (SWARM_NAME_VERIFIER_RE.test(n)) return "verifier";
+    if (SWARM_NAME_EXPLORER_RE.test(n)) return "explorer";
+  }
+
+  const b = String(brief || "");
+  if (b) {
+    const roleMatch = SWARM_BRIEF_ROLE_RE.exec(b);
+    if (roleMatch) {
+      return normalizeRole(roleMatch[1]);
+    }
+    if (SWARM_BRIEF_READONLY_RE.test(b)) {
+      return "explorer";
+    }
+  }
+
+  return "implementer";
 }
 
 function normalizeExplicitModel(val) {
@@ -298,6 +390,11 @@ function getPluginRootDir() {
 
 function getSharedDataDir() {
   const custom = process.env.AGY_PROJECTS_DATA_DIR?.trim();
+  if (process.env.NODE_TEST_CONTEXT && !custom) {
+    throw new Error(
+      "Refusing to resolve live AGY_PROJECTS_DATA_DIR inside NODE_TEST_CONTEXT when AGY_PROJECTS_DATA_DIR is missing or empty."
+    );
+  }
   const dir = custom
     ? path.resolve(custom)
     : path.join(getAppDataDir(), "plugin_data", "agy-projects");
@@ -332,14 +429,27 @@ function writeTextAtomic(filePath, content, mode = 0o644) {
   fs.renameSync(tmpPath, filePath);
 }
 
-function resolveRealPathWithAncestor(targetPath) {
+function resolveRealPathWithAncestor(targetPath, depth = 0) {
   const abs = path.resolve(String(targetPath || ""));
+  if (depth > 16) {
+    return path.join(path.parse(abs).root, ".agy-symlink-loop-blocked", path.basename(abs) || "target");
+  }
   try {
     return fs.realpathSync.native(abs);
   } catch {
     const tail = [];
     let curr = abs;
     while (curr && curr !== path.dirname(curr)) {
+      try {
+        if (fs.lstatSync(curr).isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(curr);
+          const realParent = resolveRealPathWithAncestor(path.dirname(curr), depth + 1);
+          const resolvedLink = path.isAbsolute(linkTarget)
+            ? linkTarget
+            : path.resolve(realParent, linkTarget);
+          return resolveRealPathWithAncestor(path.join(resolvedLink, ...tail), depth + 1);
+        }
+      } catch {}
       const parent = path.dirname(curr);
       tail.unshift(path.basename(curr));
       curr = parent;
@@ -355,6 +465,19 @@ function resolveRealPathWithAncestor(targetPath) {
 function pathsEqual(a, b) {
   const pa = path.resolve(a);
   const pb = path.resolve(b);
+  if (process.platform === "darwin" || process.platform === "win32") {
+    return pa.toLowerCase() === pb.toLowerCase();
+  }
+  return pa === pb;
+}
+
+function sameWorkspacePath(a, b) {
+  if (!a || !b) return false;
+  const strA = String(a).trim();
+  const strB = String(b).trim();
+  if (!strA || !strB) return false;
+  const pa = resolveRealPathWithAncestor(strA);
+  const pb = resolveRealPathWithAncestor(strB);
   if (process.platform === "darwin" || process.platform === "win32") {
     return pa.toLowerCase() === pb.toLowerCase();
   }
@@ -618,10 +741,11 @@ function updateRegistry(mutator) {
 function syncConversationBinding(conversationId, bindingEntry) {
   const cid = String(conversationId || "").trim();
   if (!cid || !bindingEntry || !bindingEntry.workspacePath) return null;
+  const canonWs = resolveRealPathWithAncestor(bindingEntry.workspacePath);
   let result = null;
   updateRegistry((reg) => {
     result = {
-      workspacePath: path.resolve(bindingEntry.workspacePath),
+      workspacePath: canonWs,
       role: bindingEntry.role === "coordinator" ? "coordinator" : "worker",
       threadId: bindingEntry.threadId || null,
       projectId: bindingEntry.projectId || null
@@ -646,30 +770,97 @@ function removeConversationBinding(conversationId) {
 }
 
 function selectProject({ projectId = null, workspacePath = null, bindCoordinatorConversationId = null } = {}) {
+  const canonInputWs =
+    workspacePath !== undefined && workspacePath !== null && String(workspacePath).trim() !== ""
+      ? resolveRealPathWithAncestor(String(workspacePath).trim())
+      : null;
   let target = null;
+  let targetWs = null;
   updateRegistry((reg) => {
     target = reg.projects.find(
       (p) =>
-        (projectId && p.projectId === projectId) ||
-        (workspacePath && path.resolve(p.workspacePath) === path.resolve(workspacePath))
+        p &&
+        ((projectId && p.projectId === projectId) ||
+          (canonInputWs && p.workspacePath && sameWorkspacePath(p.workspacePath, canonInputWs)))
     );
     if (!target) {
       throw new Error("Matching project not found in registry.");
     }
+    targetWs = resolveRealPathWithAncestor(target.workspacePath);
+    target.workspacePath = targetWs;
     reg.activeProjectId = target.projectId;
   });
   const bindId = bindCoordinatorConversationId ? String(bindCoordinatorConversationId).trim() : null;
   if (bindId) {
-    const cfg = loadProjectConfig(target.workspacePath);
+    const cfg = loadProjectConfig(targetWs);
     if (cfg) {
       cfg.coordinatorConversationId = bindId;
-      saveProjectConfig(target.workspacePath, cfg);
+      saveProjectConfig(targetWs, cfg);
     }
   }
   return {
-    selected: loadProjectConfig(target.workspacePath),
-    workspacePath: target.workspacePath,
+    selected: loadProjectConfig(targetWs),
+    workspacePath: targetWs,
     coordinatorBound: Boolean(bindId)
+  };
+}
+
+function unregisterProject({ projectId = null, workspacePath = null } = {}) {
+  const pid = projectId ? String(projectId).trim() : null;
+  const rawWs = workspacePath ? String(workspacePath).trim() : null;
+  const normWs = rawWs ? resolveRealPathWithAncestor(rawWs) : null;
+  if (!pid && !normWs) {
+    const err = new Error("projectId or workspacePath is required to unregister a project.");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let removed = null;
+  let prunedBindings = 0;
+  let clearedActiveProjectId = false;
+
+  const nextReg = updateRegistry((reg) => {
+    const idx = reg.projects.findIndex((p) => {
+      if (!p) return false;
+      if (pid && p.projectId === pid) return true;
+      if (normWs && p.workspacePath && sameWorkspacePath(p.workspacePath, normWs)) return true;
+      return false;
+    });
+    if (idx === -1) {
+      const err = new Error("Matching project not found in registry.");
+      err.statusCode = 404;
+      throw err;
+    }
+    removed = reg.projects[idx];
+    reg.projects.splice(idx, 1);
+
+    const removedPid = removed.projectId || null;
+    const removedWs = removed.workspacePath ? resolveRealPathWithAncestor(removed.workspacePath) : null;
+
+    if (reg.activeProjectId && removedPid && reg.activeProjectId === removedPid) {
+      reg.activeProjectId = null;
+      clearedActiveProjectId = true;
+    }
+
+    if (isPlainObject(reg.boundConversations)) {
+      for (const [cid, entry] of Object.entries(reg.boundConversations)) {
+        if (!entry || typeof entry !== "object") continue;
+        const matchPid = Boolean(removedPid && entry.projectId && entry.projectId === removedPid);
+        const matchWs = Boolean(removedWs && entry.workspacePath && sameWorkspacePath(entry.workspacePath, removedWs));
+        if (matchPid || matchWs) {
+          delete reg.boundConversations[cid];
+          prunedBindings++;
+        }
+      }
+    }
+  });
+
+  return {
+    ok: true,
+    unregistered: removed,
+    prunedBindings,
+    clearedActiveProjectId,
+    activeProjectId: nextReg.activeProjectId
   };
 }
 
@@ -680,6 +871,7 @@ function listProjects({ includeArchived = false } = {}) {
     : reg.projects.filter((p) => p.status !== "archived");
 
   const enriched = filtered.map((p) => {
+    const workspaceExists = Boolean(p.workspacePath && fs.existsSync(p.workspacePath));
     let activeThreadCount = 0;
     let openPrCount = 0;
     if (p.workspacePath && hasProjectInitialized(p.workspacePath)) {
@@ -699,6 +891,7 @@ function listProjects({ includeArchived = false } = {}) {
     }
     return {
       ...p,
+      workspaceExists,
       activeThreadCount,
       openPrCount,
       isActive: p.projectId === reg.activeProjectId
@@ -823,29 +1016,31 @@ function loadProjectConfig(workspacePath) {
 
 function saveProjectConfig(workspacePath, cfg) {
   validateInstructions(cfg.instructions);
+  const absWs = resolveRealPathWithAncestor(workspacePath);
   cfg.updatedAt = nowIso();
-  const cfgPath = path.join(getProjectDir(workspacePath), "config.json");
+  const cfgPath = path.join(getProjectDir(absWs), "config.json");
   writeJsonAtomic(cfgPath, cfg, 0o600);
 
   // Sync summary entry in global registry under lock
-  const absWs = path.resolve(workspacePath);
   const nextCoordId = cfg.coordinatorConversationId ? String(cfg.coordinatorConversationId).trim() : null;
   const staleWorkspaces = new Set();
   updateRegistry((reg) => {
-    const idx = reg.projects.findIndex((p) => p.projectId === cfg.projectId || path.resolve(p.workspacePath) === absWs);
+    const idx = reg.projects.findIndex(
+      (p) => p && (p.projectId === cfg.projectId || (p.workspacePath && sameWorkspacePath(p.workspacePath, absWs)))
+    );
     const prevCoordId = idx >= 0 ? reg.projects[idx]?.coordinatorConversationId : null;
     if (prevCoordId && prevCoordId !== nextCoordId) {
       delete reg.boundConversations[prevCoordId];
     }
     if (nextCoordId) {
       const prevBound = reg.boundConversations[nextCoordId];
-      if (prevBound?.workspacePath && path.resolve(prevBound.workspacePath) !== absWs) {
-        staleWorkspaces.add(path.resolve(prevBound.workspacePath));
+      if (prevBound?.workspacePath && !sameWorkspacePath(prevBound.workspacePath, absWs)) {
+        staleWorkspaces.add(resolveRealPathWithAncestor(prevBound.workspacePath));
       }
       for (const other of reg.projects) {
         if (!other || !other.workspacePath) continue;
-        const otherWs = path.resolve(other.workspacePath);
-        if (other.projectId === cfg.projectId || otherWs === absWs) continue;
+        const otherWs = resolveRealPathWithAncestor(other.workspacePath);
+        if (other.projectId === cfg.projectId || sameWorkspacePath(otherWs, absWs)) continue;
         if (other.coordinatorConversationId === nextCoordId) {
           other.coordinatorConversationId = null;
           other.updatedAt = cfg.updatedAt;
@@ -1290,7 +1485,7 @@ function updateProjectSettings(workspacePath, patch = {}) {
 const dbCache = new Map();
 
 function openProjectDb(workspacePath) {
-  const absWs = path.resolve(workspacePath);
+  const absWs = resolveRealPathWithAncestor(workspacePath);
   const dbPath = path.join(getProjectDir(absWs), "state", "project_index.db");
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   let db = dbCache.get(dbPath);
@@ -1411,6 +1606,7 @@ function openProjectDb(workspacePath) {
       producer_thread_id    TEXT REFERENCES threads(thread_id),
       title                 TEXT NOT NULL,
       rel_path              TEXT NOT NULL UNIQUE,
+      origin_source_path    TEXT,
       mime_type             TEXT NOT NULL,
       byte_size             INTEGER NOT NULL,
       page_count            INTEGER,
@@ -1525,6 +1721,9 @@ function openProjectDb(workspacePath) {
   ensureColumnExists(prCols, "pull_requests", "deletions", "INTEGER NOT NULL DEFAULT 0");
   ensureColumnExists(prCols, "pull_requests", "changed_files", "INTEGER NOT NULL DEFAULT 0");
 
+  const itemCols = new Set(db.prepare("PRAGMA table_info(library_items)").all().map((r) => r.name));
+  ensureColumnExists(itemCols, "library_items", "origin_source_path", "TEXT");
+
   const chunkCols = new Set(db.prepare("PRAGMA table_info(library_chunks)").all().map((r) => r.name));
   ensureColumnExists(chunkCols, "library_chunks", "header_mode", "TEXT NOT NULL DEFAULT 'structural_offline'");
 
@@ -1535,8 +1734,278 @@ function openProjectDb(workspacePath) {
 
   const hookCols = new Set(db.prepare("PRAGMA table_info(session_hook_state)").all().map((r) => r.name));
   ensureColumnExists(hookCols, "session_hook_state", "last_config_hash", "TEXT");
+  ensureColumnExists(hookCols, "session_hook_state", "last_invocation_num", "INTEGER NOT NULL DEFAULT 0");
   dbCache.set(dbPath, db);
   return db;
+}
+
+function checkpointAllDbs() {
+  let checkpointedCount = 0;
+  const entries = Array.from(dbCache.entries());
+  for (const [dbPath, conn] of entries) {
+    try {
+      conn.prepare("SELECT 1").get();
+    } catch {
+      dbCache.delete(dbPath);
+      continue;
+    }
+    try {
+      conn.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      checkpointedCount++;
+    } catch {}
+  }
+  return { checkpointedCount, totalCached: entries.length };
+}
+
+function closeAllDbs() {
+  let closedCount = 0;
+  const entries = Array.from(dbCache.entries());
+  for (const [dbPath, conn] of entries) {
+    try {
+      conn.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {}
+    try {
+      conn.close();
+      closedCount++;
+    } catch {}
+    dbCache.delete(dbPath);
+  }
+  return { closedCount };
+}
+
+function isSwarmMemberKilledOrAbsentForThread(appDataDir, coordId, cid, thread) {
+  let foundInRoster = false;
+  let killedInRoster = false;
+  if (coordId) {
+    const swarmDir = swarmSync.getSwarmDir(appDataDir, String(coordId));
+    if (swarmDir) {
+      const membersObj = readJsonSafe(path.join(swarmDir, "members.json"), null);
+      const members =
+        membersObj && isPlainObject(membersObj.members) ? membersObj.members : null;
+      if (members) {
+        const wantNameLower = thread?.swarm_member_name
+          ? String(thread.swarm_member_name).toLowerCase()
+          : "";
+        for (const [mKey, mVal] of Object.entries(members)) {
+          if (!mVal || typeof mVal !== "object") continue;
+          const matchCid = Boolean(cid && mVal.conversation_id && String(mVal.conversation_id) === cid);
+          const matchName = Boolean(wantNameLower && mKey.toLowerCase() === wantNameLower);
+          if (matchCid || matchName) {
+            foundInRoster = true;
+            killedInRoster = Boolean(
+              mVal.killed ||
+                mVal.desired_state === "KILLED" ||
+                mVal.phase === "KILLED" ||
+                String(mVal.state || "").toLowerCase() === "killed"
+            );
+            if (!killedInRoster) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (foundInRoster) {
+    return killedInRoster;
+  }
+  const sqlSwarmState = String(thread?.swarm_state || "").trim().toLowerCase();
+  if (sqlSwarmState && sqlSwarmState !== "killed") {
+    return false;
+  }
+  return true;
+}
+
+function pruneStaleBoundConversations(workspacePath = null, maxAgeDays = 7, { nowMs = Date.now() } = {}) {
+  const targetWs =
+    workspacePath !== undefined && workspacePath !== null && String(workspacePath).trim() !== ""
+      ? resolveRealPathWithAncestor(String(workspacePath).trim())
+      : null;
+  const days = Number.isFinite(Number(maxAgeDays)) && Number(maxAgeDays) >= 0 ? Number(maxAgeDays) : 7;
+  const cutoffMs = nowMs - days * 86400 * 1000;
+  const appDataDir = getAppDataDir();
+  const regSnap = loadRegistry();
+  if (!isPlainObject(regSnap.boundConversations)) {
+    return { prunedCount: 0, prunedConversationIds: [] };
+  }
+
+  const activeCoordinatorIds = new Set(
+    (Array.isArray(regSnap.projects) ? regSnap.projects : [])
+      .map((p) => (p && p.coordinatorConversationId ? String(p.coordinatorConversationId).trim() : ""))
+      .filter(Boolean)
+  );
+
+  const eligibleToPrune = new Set();
+  for (const [cid, entry] of Object.entries(regSnap.boundConversations)) {
+    if (!cid || !entry || typeof entry !== "object") continue;
+    if (entry.role === "coordinator" || activeCoordinatorIds.has(cid)) continue;
+    if (!entry.workspacePath) continue;
+    if (targetWs && !sameWorkspacePath(entry.workspacePath, targetWs)) continue;
+    if (!hasProjectInitialized(entry.workspacePath)) continue;
+
+    let cfg;
+    let sql;
+    try {
+      const canonEntryWs = resolveRealPathWithAncestor(entry.workspacePath);
+      cfg = loadProjectConfig(canonEntryWs);
+      if (cfg?.coordinatorConversationId && String(cfg.coordinatorConversationId).trim() === cid) continue;
+      sql = openProjectDb(canonEntryWs);
+    } catch {
+      continue;
+    }
+
+    const thread =
+      sql.prepare("SELECT * FROM threads WHERE conversation_id = ?").get(cid) ||
+      (entry.threadId ? sql.prepare("SELECT * FROM threads WHERE thread_id = ?").get(entry.threadId) : null);
+    if (!thread || thread.ui_bucket !== "resolved") continue;
+
+    const tsStr = thread.resolved_at || thread.updated_at || "";
+    const tsMs = Date.parse(tsStr);
+    if (!Number.isFinite(tsMs) || tsMs > cutoffMs) continue;
+
+    const originCoordId = thread.swarm_origin_coordinator_id || cfg?.coordinatorConversationId || null;
+    if (!isSwarmMemberKilledOrAbsentForThread(appDataDir, originCoordId, cid, thread)) {
+      continue;
+    }
+
+    eligibleToPrune.add(cid);
+  }
+
+  if (eligibleToPrune.size === 0) {
+    return { prunedCount: 0, prunedConversationIds: [] };
+  }
+
+  const prunedConversationIds = [];
+  updateRegistry((reg) => {
+    if (!isPlainObject(reg.boundConversations)) return;
+    const liveCoordIds = new Set(
+      (Array.isArray(reg.projects) ? reg.projects : [])
+        .map((p) => (p && p.coordinatorConversationId ? String(p.coordinatorConversationId).trim() : ""))
+        .filter(Boolean)
+    );
+    for (const cid of eligibleToPrune) {
+      const cur = reg.boundConversations[cid];
+      if (!cur || cur.role === "coordinator" || liveCoordIds.has(cid)) continue;
+      delete reg.boundConversations[cid];
+      prunedConversationIds.push(cid);
+    }
+  });
+
+  return { prunedCount: prunedConversationIds.length, prunedConversationIds };
+}
+
+function pruneStaleSidecarEvents(maxAgeDays = 7, { eventsDir = null, nowMs = Date.now() } = {}) {
+  const days = Number.isFinite(Number(maxAgeDays)) && Number(maxAgeDays) >= 0 ? Number(maxAgeDays) : 7;
+  const cutoffMs = nowMs - days * 86400 * 1000;
+  const dirs = [];
+  if (eventsDir) {
+    dirs.push(path.resolve(String(eventsDir)));
+  } else {
+    if (!(process.env.AGY_PROJECTS_DATA_DIR?.trim() && !process.env.ANTIGRAVITY_APP_DATA_DIR?.trim())) {
+      dirs.push(path.join(getAppDataDir(), "sidecar_data", "agy-projects", "project_hub", "events"));
+    }
+    dirs.push(path.join(getSharedDataDir(), "events"));
+  }
+
+  let deletedCount = 0;
+  for (const dir of dirs) {
+    let dirLst;
+    try {
+      dirLst = fs.lstatSync(dir);
+    } catch {
+      continue;
+    }
+    if (!dirLst.isDirectory() || dirLst.isSymbolicLink()) continue;
+    let names = [];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const lst = fs.lstatSync(fullPath);
+        if (!lst.isFile() || lst.isSymbolicLink()) continue;
+        if (lst.mtimeMs <= cutoffMs) {
+          fs.unlinkSync(fullPath);
+          deletedCount++;
+        }
+      } catch {}
+    }
+  }
+  return { deletedCount };
+}
+
+function sweepStaleIdleThreads(workspacePath, { nowMs = Date.now() } = {}) {
+  if (!workspacePath || !hasProjectInitialized(workspacePath)) {
+    return { resolvedCount: 0, skippedUnhandledCount: 0, cleanedWorktreeCount: 0 };
+  }
+  const absWs = resolveRealPathWithAncestor(workspacePath);
+  const cfg = loadProjectConfig(absWs);
+  if (!cfg || cfg.status !== "active") {
+    return { resolvedCount: 0, skippedUnhandledCount: 0, cleanedWorktreeCount: 0 };
+  }
+  const days = Number(cfg.orchestration?.idleAutoResolveDays || 7);
+  const cutoffIso = new Date(nowMs - days * 86400 * 1000).toISOString();
+  const sql = openProjectDb(absWs);
+
+  const stale = sql
+    .prepare(
+      "SELECT thread_id, worktree_path, repo_id, execution_backend, swarm_member_name, swarm_state, swarm_last_seq, swarm_handled_seq, last_summary FROM threads WHERE ui_bucket = 'idle' AND updated_at <= ?"
+    )
+    .all(cutoffIso);
+
+  let resolvedCount = 0;
+  let skippedUnhandledCount = 0;
+  let cleanedWorktreeCount = 0;
+
+  for (const t of stale) {
+    const isSwarm =
+      t.execution_backend === "swarm" || Boolean(t.swarm_state) || Boolean(t.swarm_member_name);
+    const lastSeq = Number(t.swarm_last_seq || 0);
+    const handledSeq = Number(t.swarm_handled_seq || 0);
+    if (isSwarm && lastSeq > handledSeq) {
+      skippedUnhandledCount++;
+      continue;
+    }
+    const prevSummary = typeof t.last_summary === "string" ? t.last_summary.trim() : "";
+    const autoSuffix = `(Auto-resolved after ${days}d idle)`;
+    const nextSummary = prevSummary
+      ? /\bAuto-resolved after \d+/i.test(prevSummary)
+        ? prevSummary
+        : `${prevSummary} ${autoSuffix}`
+      : `Auto-resolved after ${days} days idle.`;
+    updateThreadState(absWs, {
+      threadId: t.thread_id,
+      uiBucket: "resolved",
+      summary: nextSummary
+    });
+    resolvedCount++;
+    const normSwarmState = String(t.swarm_state || "").toLowerCase();
+    const isLiveOrWaitingSwarm = isSwarm && (normSwarmState === "waiting" || normSwarmState === "working");
+    if (t.worktree_path && !isLiveOrWaitingSwarm) {
+      try {
+        manageWorktree(absWs, { action: "cleanup", threadId: t.thread_id });
+        cleanedWorktreeCount++;
+      } catch {}
+    }
+  }
+
+  const lingeringResolved = sql
+    .prepare(
+      "SELECT thread_id, worktree_path, worktrees_json, repo_id FROM threads WHERE ui_bucket = 'resolved' AND (worktree_path IS NOT NULL OR worktrees_json NOT IN ('', '{}')) AND NOT ((execution_backend = 'swarm' OR swarm_member_name IS NOT NULL) AND COALESCE(swarm_state, '') IN ('waiting', 'working'))"
+    )
+    .all();
+  for (const t of lingeringResolved) {
+    try {
+      manageWorktree(absWs, { action: "cleanup", threadId: t.thread_id });
+      cleanedWorktreeCount++;
+    } catch {}
+  }
+
+  return { resolvedCount, skippedUnhandledCount, cleanedWorktreeCount };
 }
 
 // ---------- Session Lookup (Fast Hook Resolution) ----------
@@ -1552,7 +2021,7 @@ function resolveSessionBinding(conversationId, workspacePaths = []) {
   if (Object.prototype.hasOwnProperty.call(reg.boundConversations, cid)) {
     const entry = reg.boundConversations[cid];
     if (entry && entry.workspacePath && hasProjectInitialized(entry.workspacePath)) {
-      const absWs = path.resolve(entry.workspacePath);
+      const absWs = resolveRealPathWithAncestor(entry.workspacePath);
       if (entry.role === "coordinator") {
         const cfg = loadProjectConfig(absWs);
         if (cfg && cfg.coordinatorConversationId === cid) {
@@ -1590,7 +2059,7 @@ function resolveSessionBinding(conversationId, workspacePaths = []) {
   // Step B: Direct match on Coordinator conversationId in registry projects[]
   const coordProj = reg.projects.find((p) => p && p.coordinatorConversationId === cid);
   if (coordProj && hasProjectInitialized(coordProj.workspacePath)) {
-    const absWs = path.resolve(coordProj.workspacePath);
+    const absWs = resolveRealPathWithAncestor(coordProj.workspacePath);
     syncConversationBinding(cid, {
       workspacePath: absWs,
       role: "coordinator",
@@ -1615,10 +2084,10 @@ function resolveSessionBinding(conversationId, workspacePaths = []) {
       const nextReg = loadRegistry();
       const candidates = new Set();
       for (const wp of workspacePaths || []) {
-        if (wp) candidates.add(path.resolve(wp));
+        if (wp) candidates.add(resolveRealPathWithAncestor(wp));
       }
       for (const p of nextReg.projects) {
-        if (p && p.workspacePath) candidates.add(path.resolve(p.workspacePath));
+        if (p && p.workspacePath) candidates.add(resolveRealPathWithAncestor(p.workspacePath));
       }
 
       let matchedBinding = null;
@@ -1694,7 +2163,7 @@ function resolveActiveWorkspace(explicitWorkspacePath, explicitProjectId) {
       ? String(explicitProjectId).trim()
       : "";
   if (trimmedWs) {
-    const absWs = path.resolve(trimmedWs);
+    const absWs = resolveRealPathWithAncestor(trimmedWs);
     if (!hasProjectInitialized(absWs)) {
       const err = new Error(
         `Explicit workspacePath '${absWs}' is not an initialized AGY Project. Initialize it first with create_project({ name, workspacePath }) or pass a valid project workspacePath.`
@@ -1708,7 +2177,7 @@ function resolveActiveWorkspace(explicitWorkspacePath, explicitProjectId) {
       const reg = loadRegistry();
       const regEntry = reg.projects.find((p) => p.projectId === trimmedPid);
       const matchesCfg = cfg?.projectId === trimmedPid;
-      const matchesReg = Boolean(regEntry && path.resolve(regEntry.workspacePath) === absWs);
+      const matchesReg = Boolean(regEntry && regEntry.workspacePath && sameWorkspacePath(regEntry.workspacePath, absWs));
       if (!matchesCfg && !matchesReg) {
         const err = new Error(
           `Explicit projectId '${trimmedPid}' does not match initialized AGY Project at workspacePath '${absWs}' (projectId '${cfg?.projectId || "unknown"}').`
@@ -1724,7 +2193,7 @@ function resolveActiveWorkspace(explicitWorkspacePath, explicitProjectId) {
   if (trimmedPid) {
     const found = reg.projects.find((p) => p.projectId === trimmedPid);
     if (found && hasProjectInitialized(found.workspacePath)) {
-      return path.resolve(found.workspacePath);
+      return resolveRealPathWithAncestor(found.workspacePath);
     }
     const err = new Error(
       `Explicit projectId '${trimmedPid}' does not match an initialized AGY Project.`
@@ -1735,10 +2204,10 @@ function resolveActiveWorkspace(explicitWorkspacePath, explicitProjectId) {
   }
   if (reg.activeProjectId) {
     const active = reg.projects.find((p) => p.projectId === reg.activeProjectId);
-    if (active && hasProjectInitialized(active.workspacePath)) return path.resolve(active.workspacePath);
+    if (active && hasProjectInitialized(active.workspacePath)) return resolveRealPathWithAncestor(active.workspacePath);
   }
   const firstValid = reg.projects.find((p) => hasProjectInitialized(p.workspacePath));
-  return firstValid ? path.resolve(firstValid.workspacePath) : null;
+  return firstValid ? resolveRealPathWithAncestor(firstValid.workspacePath) : null;
 }
 
 // ---------- Memory Management (<=200 lines & <=16k chars hard guard) ----------
@@ -1906,13 +2375,39 @@ function consolidateMemories(workspacePath) {
 
 // ---------- Project Initialization & Day-1 Onboarding ----------
 
+const CODE_WORKSPACE_MANIFESTS = [
+  ".git",
+  "package.json",
+  "pyproject.toml",
+  "Cargo.toml",
+  "go.mod",
+  "Makefile",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "Gemfile",
+  "composer.json",
+  "CMakeLists.txt"
+];
+
+function isCodeWorkspace(workspacePath) {
+  if (!workspacePath) return false;
+  const absWs = resolveRealPathWithAncestor(workspacePath);
+  if (!fs.existsSync(absWs)) return false;
+  for (const marker of CODE_WORKSPACE_MANIFESTS) {
+    if (fs.existsSync(path.join(absWs, marker))) return true;
+  }
+  return false;
+}
+
 function createProject({ name, workspacePath, goal = "", instructions = "", coordinatorConversationId = null, createDirIfMissing = true }) {
   validateInstructions(instructions);
-  const absWs = path.resolve(workspacePath);
-  if (!fs.existsSync(absWs)) {
-    if (!createDirIfMissing) throw new Error(`Workspace directory does not exist: ${absWs}`);
-    fs.mkdirSync(absWs, { recursive: true });
+  const preAbsWs = resolveRealPathWithAncestor(workspacePath);
+  if (!fs.existsSync(preAbsWs)) {
+    if (!createDirIfMissing) throw new Error(`Workspace directory does not exist: ${preAbsWs}`);
+    fs.mkdirSync(preAbsWs, { recursive: true });
   }
+  const absWs = resolveRealPathWithAncestor(preAbsWs);
 
   const pDir = getProjectDir(absWs);
   fs.mkdirSync(path.join(pDir, "library", "inputs"), { recursive: true });
@@ -1951,24 +2446,140 @@ function createProject({ name, workspacePath, goal = "", instructions = "", coor
   // Seed Day-1 onboarding suggestions if no threads exist yet
   const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM threads").get();
   if (!countRow || Number(countRow.cnt) === 0) {
-    proposeThreads(absWs, [
-      {
-        title: "Map repository architecture & seed MEMORY.md",
-        description: "Perform a read-only structural scan of directories, entrypoints, and local CLAUDE.md/GEMINI.md rules, then populate initial Project Memory topics.",
-        role: "explorer"
-      },
-      {
-        title: "Audit build, lint, typecheck & CI workflows",
-        description: "Inspect package manifests, Makefiles, and GitHub Actions workflows to record exact verification commands in MEMORY.md.",
-        role: "explorer"
-      }
-    ]);
+    if (isCodeWorkspace(absWs)) {
+      proposeThreads(absWs, [
+        {
+          title: "Map repository architecture & seed MEMORY.md",
+          description: "Perform a read-only structural scan of directories, entrypoints, and local CLAUDE.md/GEMINI.md rules, then populate initial Project Memory topics.",
+          role: "explorer"
+        },
+        {
+          title: "Audit build, lint, typecheck & CI workflows",
+          description: "Inspect package manifests, Makefiles, and GitHub Actions workflows to record exact verification commands in MEMORY.md.",
+          role: "explorer"
+        }
+      ]);
+    } else {
+      proposeThreads(absWs, [
+        {
+          title: "Survey workspace documents & seed MEMORY.md",
+          description: "Perform a read-only survey of workspace folders, notes, reference files, and deliverables, then populate initial Project Memory topics.",
+          role: "explorer"
+        }
+      ]);
+    }
   }
 
   return { config: cfg, workspacePath: absWs, projectDir: pDir };
 }
 
 // ---------- Repositories & Git Worktrees ----------
+
+const MAX_REPO_RULE_FILE_BYTES = 256 * 1024;
+const GIT_WORKTREE_TIMEOUT_MS = 15000;
+const REMOTE_GIT_URL_RE = /^(?:https?:\/\/|git@|ssh:\/\/|git:\/\/)/i;
+
+function getGitMetadataTimeoutMs(overrideMs) {
+  const raw = overrideMs !== undefined ? Number(overrideMs) : Number(process.env.AGY_GIT_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw >= 50 && raw <= 60000) return Math.floor(raw);
+  return 3000;
+}
+
+function gitExecEnv() {
+  return { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "" };
+}
+
+function createHttpError(message, statusCode = 400) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+function expandLeadingTilde(rawPath) {
+  if (rawPath === "~") return os.homedir();
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+function canonicalizeExistingDir(dirPath) {
+  try {
+    return fs.realpathSync(dirPath);
+  } catch {
+    return path.resolve(dirPath);
+  }
+}
+
+function normalizeAndValidateRepoPath(localPath) {
+  if (typeof localPath !== "string" || !localPath.trim()) {
+    throw createHttpError("localPath is required and must be a non-empty local directory path.", 400);
+  }
+  const trimmed = localPath.trim();
+  if (REMOTE_GIT_URL_RE.test(trimmed)) {
+    throw createHttpError(
+      "Expected a local Git repository directory path, not a remote URL. Clone the repository locally first and provide its local folder path.",
+      400
+    );
+  }
+  const expanded = expandLeadingTilde(trimmed);
+  if (!path.isAbsolute(expanded)) {
+    throw createHttpError(
+      `Repository path must be an absolute local path (or start with ~/): ${trimmed}`,
+      400
+    );
+  }
+  const absRepo = path.resolve(expanded);
+  let stat;
+  try {
+    stat = fs.statSync(absRepo);
+  } catch {
+    throw createHttpError(`Repository path not found: ${absRepo}`, 400);
+  }
+  if (!stat.isDirectory()) {
+    throw createHttpError(`Repository path must be a directory: ${absRepo}`, 400);
+  }
+  return canonicalizeExistingDir(absRepo);
+}
+
+function mapGitRevParseError(err, absRepo) {
+  if (isGitTimeoutError(err)) {
+    return createHttpError(`Timed out inspecting Git repository at ${absRepo}.`, 504);
+  }
+  if (err && err.code === "ENOENT") {
+    return createHttpError("git executable not found on PATH.", 500);
+  }
+  return createHttpError(
+    `Not a Git repository: ${absRepo}. Provide a local directory containing a Git repository.`,
+    400
+  );
+}
+
+function isGitTimeoutError(err) {
+  return Boolean(err && (err.killed || err.code === "ETIMEDOUT" || err.signal === "SIGTERM"));
+}
+
+function defaultGitRunnerAsync(args, { timeoutMs } = {}) {
+  const timeout = getGitMetadataTimeoutMs(timeoutMs);
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      "git",
+      args,
+      {
+        encoding: "utf8",
+        timeout,
+        env: gitExecEnv()
+      },
+      (err, stdout) => {
+        if (err) reject(err);
+        else resolve(String(stdout || ""));
+      }
+    );
+    try {
+      child.stdin?.end?.();
+    } catch {}
+  });
+}
 
 function detectRepoRuleFiles(repoDir) {
   const absRepo = path.resolve(String(repoDir || ""));
@@ -2007,14 +2618,28 @@ function detectRepoRuleFiles(repoDir) {
   return found;
 }
 
-function computeRepoRulesEtag(repoDir) {
-  const found = detectRepoRuleFiles(repoDir);
+function computeRepoRulesEtag(repoDir, precomputedRuleFiles = null) {
+  const found = Array.isArray(precomputedRuleFiles) ? precomputedRuleFiles : detectRepoRuleFiles(repoDir);
   if (found.length === 0) return null;
   const hash = crypto.createHash("sha256");
   let count = 0;
   for (const { relPath, absPath } of found) {
     try {
-      const content = fs.readFileSync(absPath, "utf8");
+      const st = fs.statSync(absPath);
+      if (!st.isFile()) continue;
+      let content;
+      if (st.size > MAX_REPO_RULE_FILE_BYTES) {
+        const fd = fs.openSync(absPath, "r");
+        try {
+          const buf = Buffer.allocUnsafe(MAX_REPO_RULE_FILE_BYTES);
+          const bytesRead = fs.readSync(fd, buf, 0, MAX_REPO_RULE_FILE_BYTES, 0);
+          content = buf.subarray(0, bytesRead).toString("utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        content = fs.readFileSync(absPath, "utf8");
+      }
       hash.update(`${relPath}\0${content}\0`);
       count++;
     } catch {}
@@ -2023,37 +2648,43 @@ function computeRepoRulesEtag(repoDir) {
   return hash.digest("hex").slice(0, 16);
 }
 
-function bindRepository(workspacePath, { localPath, name, defaultBranch }) {
-  const absRepo = path.resolve(localPath);
-  if (!fs.existsSync(absRepo)) throw new Error(`Repository path not found: ${absRepo}`);
+function upsertBoundRepository(
+  workspacePath,
+  absRepo,
+  { name, remoteUrl, detectedBranch, remoteTimedOut = false, branchTimedOut = false, hasExplicitBranch = false }
+) {
   const db = openProjectDb(workspacePath);
-  let remoteUrl = null;
-  let detectedBranch = defaultBranch || "main";
-  try {
-    remoteUrl = execFileSync("git", ["-C", absRepo, "remote", "get-url", "origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  } catch {}
-  if (!defaultBranch) {
-    try {
-      const sym = execFileSync("git", ["-C", absRepo, "symbolic-ref", "--short", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-      if (sym) detectedBranch = sym;
-    } catch {}
-  }
-
   const ruleFiles = detectRepoRuleFiles(absRepo);
-  const claudeMdEtag = computeRepoRulesEtag(absRepo);
+  const claudeMdEtag = computeRepoRulesEtag(absRepo, ruleFiles);
 
-  const existing = db.prepare("SELECT repo_id FROM repositories WHERE local_path = ?").get(absRepo);
+  const existing = db.prepare("SELECT repo_id, remote_url, default_branch FROM repositories WHERE local_path = ?").get(absRepo);
   const repoId = existing ? existing.repo_id : `repo-${sha256Hex(absRepo).slice(0, 8)}`;
   const repoName = name || path.basename(absRepo);
+  const preserveRemote = remoteTimedOut ? 1 : 0;
+  const preserveBranch = (remoteTimedOut || branchTimedOut) && !hasExplicitBranch ? 1 : 0;
+  const insertRemoteUrl = preserveRemote ? (remoteUrl || existing?.remote_url || null) : remoteUrl;
+  const insertBranch = preserveBranch
+    ? (existing?.default_branch || detectedBranch || "main")
+    : (detectedBranch || "main");
   db.prepare(`
     INSERT INTO repositories (repo_id, name, local_path, remote_url, default_branch, claude_md_etag, added_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(repo_id) DO UPDATE SET
       name = excluded.name,
-      remote_url = excluded.remote_url,
-      default_branch = excluded.default_branch,
+      remote_url = CASE WHEN ? = 1 THEN COALESCE(excluded.remote_url, repositories.remote_url) ELSE excluded.remote_url END,
+      default_branch = CASE WHEN ? = 1 THEN COALESCE(NULLIF(repositories.default_branch, ''), excluded.default_branch) ELSE excluded.default_branch END,
       claude_md_etag = excluded.claude_md_etag
-  `).run(repoId, repoName, absRepo, remoteUrl, detectedBranch, claudeMdEtag, nowIso());
+  `).run(
+    repoId,
+    repoName,
+    absRepo,
+    insertRemoteUrl,
+    insertBranch,
+    claudeMdEtag,
+    nowIso(),
+    preserveRemote,
+    preserveBranch
+  );
 
   const row = db.prepare("SELECT * FROM repositories WHERE repo_id = ?").get(repoId);
   return {
@@ -2064,11 +2695,137 @@ function bindRepository(workspacePath, { localPath, name, defaultBranch }) {
   };
 }
 
+function bindRepository(workspacePath, payload = {}) {
+  const { localPath, name, defaultBranch } = payload && typeof payload === "object" ? payload : {};
+  let absRepo = normalizeAndValidateRepoPath(localPath);
+  const timeout = getGitMetadataTimeoutMs();
+  const env = gitExecEnv();
+
+  if (!fs.existsSync(path.join(absRepo, ".git"))) {
+    let topLevel = "";
+    try {
+      topLevel = execFileSync("git", ["-C", absRepo, "rev-parse", "--show-toplevel"], {
+        encoding: "utf8",
+        timeout,
+        env,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+    } catch (err) {
+      throw mapGitRevParseError(err, absRepo);
+    }
+    if (!topLevel) {
+      throw createHttpError(
+        `Not a Git repository: ${absRepo}. Provide a local directory containing a Git repository.`,
+        400
+      );
+    }
+    absRepo = canonicalizeExistingDir(path.resolve(topLevel));
+  }
+
+  const explicitName = typeof name === "string" ? name.trim() : "";
+  const explicitBranch = typeof defaultBranch === "string" ? defaultBranch.trim() : "";
+  let remoteUrl = null;
+  let remoteTimedOut = false;
+  let branchTimedOut = false;
+  let detectedBranch = explicitBranch || "main";
+  try {
+    const out = execFileSync("git", ["-C", absRepo, "remote", "get-url", "origin"], {
+      encoding: "utf8",
+      timeout,
+      env,
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    if (out) remoteUrl = out;
+  } catch (err) {
+    if (isGitTimeoutError(err)) remoteTimedOut = true;
+  }
+  if (!explicitBranch && !remoteTimedOut) {
+    try {
+      const sym = execFileSync("git", ["-C", absRepo, "symbolic-ref", "--short", "HEAD"], {
+        encoding: "utf8",
+        timeout,
+        env,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+      if (sym) detectedBranch = sym;
+    } catch (err) {
+      if (isGitTimeoutError(err)) branchTimedOut = true;
+    }
+  }
+
+  return upsertBoundRepository(workspacePath, absRepo, {
+    name: explicitName,
+    remoteUrl,
+    detectedBranch,
+    remoteTimedOut,
+    branchTimedOut,
+    hasExplicitBranch: Boolean(explicitBranch)
+  });
+}
+
+async function bindRepositoryAsync(workspacePath, payload = {}, options = {}) {
+  const { localPath, name, defaultBranch } = payload && typeof payload === "object" ? payload : {};
+  let absRepo = normalizeAndValidateRepoPath(localPath);
+  const { gitRunner, timeoutMs } = options && typeof options === "object" ? options : {};
+  const runGit =
+    typeof gitRunner === "function"
+      ? (args) => Promise.resolve(gitRunner(args))
+      : (args) => defaultGitRunnerAsync(args, { timeoutMs });
+
+  if (!fs.existsSync(path.join(absRepo, ".git"))) {
+    let topLevel = "";
+    try {
+      topLevel = String((await runGit(["-C", absRepo, "rev-parse", "--show-toplevel"])) || "").trim();
+    } catch (err) {
+      throw mapGitRevParseError(err, absRepo);
+    }
+    if (!topLevel) {
+      throw createHttpError(
+        `Not a Git repository: ${absRepo}. Provide a local directory containing a Git repository.`,
+        400
+      );
+    }
+    absRepo = canonicalizeExistingDir(path.resolve(topLevel));
+  }
+
+  const explicitName = typeof name === "string" ? name.trim() : "";
+  const explicitBranch = typeof defaultBranch === "string" ? defaultBranch.trim() : "";
+  let remoteUrl = null;
+  let remoteTimedOut = false;
+  let branchTimedOut = false;
+  let detectedBranch = explicitBranch || "main";
+  try {
+    const out = String((await runGit(["-C", absRepo, "remote", "get-url", "origin"])) || "").trim();
+    if (out) remoteUrl = out;
+  } catch (err) {
+    if (isGitTimeoutError(err)) remoteTimedOut = true;
+  }
+  if (!explicitBranch && !remoteTimedOut) {
+    try {
+      const sym = String((await runGit(["-C", absRepo, "symbolic-ref", "--short", "HEAD"])) || "").trim();
+      if (sym) detectedBranch = sym;
+    } catch (err) {
+      if (isGitTimeoutError(err)) branchTimedOut = true;
+    }
+  }
+
+  return upsertBoundRepository(workspacePath, absRepo, {
+    name: explicitName,
+    remoteUrl,
+    detectedBranch,
+    remoteTimedOut,
+    branchTimedOut,
+    hasExplicitBranch: Boolean(explicitBranch)
+  });
+}
+
 function listLinkedGitWorktrees(repoLocalPath) {
   if (!repoLocalPath || !fs.existsSync(repoLocalPath)) return [];
   try {
     const out = execFileSync("git", ["-C", repoLocalPath, "worktree", "list", "--porcelain"], {
       encoding: "utf8",
+      timeout: getGitMetadataTimeoutMs(),
+      env: gitExecEnv(),
       stdio: ["ignore", "pipe", "ignore"]
     });
     const paths = [];
@@ -2089,6 +2846,8 @@ function pruneGitWorktreesSafe(repoLocalPath) {
   try {
     execFileSync("git", ["-C", repoLocalPath, "worktree", "prune"], {
       encoding: "utf8",
+      timeout: getGitMetadataTimeoutMs(),
+      env: gitExecEnv(),
       stdio: ["ignore", "ignore", "ignore"]
     });
   } catch {}
@@ -2258,7 +3017,10 @@ function manageWorktree(workspacePath, { action, threadId, repoId, baseBranch, r
     if (newlyCreated) {
       const base = baseBranch || repo.default_branch || "HEAD";
       execFileSync("git", ["-C", repo.local_path, "worktree", "add", "-B", branchName, wtPath, base], {
-        encoding: "utf8"
+        encoding: "utf8",
+        timeout: GIT_WORKTREE_TIMEOUT_MS,
+        env: gitExecEnv(),
+        stdio: ["ignore", "pipe", "pipe"]
       });
     }
     worktreesMap[repo.repo_id] = {
@@ -2345,6 +3107,8 @@ function manageWorktree(workspacePath, { action, threadId, repoId, baseBranch, r
             try {
               execFileSync("git", ["-C", repoRow.local_path, "worktree", "remove", "--force", absTarget], {
                 encoding: "utf8",
+                timeout: GIT_WORKTREE_TIMEOUT_MS,
+                env: gitExecEnv(),
                 stdio: ["ignore", "pipe", "ignore"]
               });
             } catch {}
@@ -3690,128 +4454,206 @@ function registerThread(workspacePath, payload) {
   const cfg = loadProjectConfig(workspacePath);
   const ts = nowIso();
   const id = payload.threadId || `t-${crypto.randomUUID().slice(0, 8)}`;
-  const existing = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(id);
-  checkThreadQuota(workspacePath, { skipCounts: Boolean(existing && existing.ui_bucket === "working") });
+  const preExisting = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(id);
+  const preConvOwner = payload.conversationId
+    ? db.prepare("SELECT * FROM threads WHERE conversation_id = ?").get(payload.conversationId)
+    : null;
+  const isPreTransientSwarm = Boolean(
+    preConvOwner &&
+      preConvOwner.thread_id !== id &&
+      /^swarm-[a-f0-9]{8}$/i.test(String(preConvOwner.thread_id))
+  );
+  checkThreadQuota(workspacePath, {
+    skipCounts: Boolean(
+      (preExisting && preExisting.ui_bucket === "working") ||
+        (isPreTransientSwarm && preConvOwner.ui_bucket === "working")
+    )
+  });
 
-  const role = normalizeRole(payload.role || "implementer");
-  const wsMode = payload.workspaceMode || cfg?.orchestration?.defaultWorkspaceMode || "share";
   const preWorktreesMap = loadPreThreadWorktreesMap(workspacePath, id, db);
-  let mergedWorktreesMap = { ...preWorktreesMap };
-  if (existing?.worktrees_json) {
-    try {
-      const exMap = JSON.parse(existing.worktrees_json);
-      if (isPlainObject(exMap)) mergedWorktreesMap = { ...mergedWorktreesMap, ...exMap };
-    } catch {}
-  }
-  const firstPreEntry = Object.values(mergedWorktreesMap)[0] || null;
-  const validatedWorktreePath = payload.worktreePath
+  const explicitValidatedWorktreePath = payload.worktreePath
     ? validateWorktreePath(workspacePath, payload.worktreePath, db)
-    : (existing?.worktree_path || firstPreEntry?.worktreePath || null);
-  const resolvedRepoId = payload.repoId || existing?.repo_id || firstPreEntry?.repoId || null;
-  const resolvedBranchName = payload.branchName || existing?.branch_name || firstPreEntry?.branchName || null;
-  const mergedWorktreesJson = JSON.stringify(mergedWorktreesMap);
-  const execBackend = payload.executionBackend
-    ? String(payload.executionBackend)
-    : existing?.execution_backend || "subagent";
-  const swarmMemberName = payload.swarmMemberName !== undefined ? (payload.swarmMemberName || null) : (existing?.swarm_member_name || null);
-  const swarmModel =
-    payload.swarmModel !== undefined
-      ? normalizeExplicitModel(payload.swarmModel)
-      : normalizeExplicitModel(existing?.swarm_model);
-  const model = resolveConfiguredThreadModel(cfg, role, payload.model, swarmModel, existing?.model);
-  const swarmState = payload.swarmState !== undefined ? (payload.swarmState || null) : (existing?.swarm_state || null);
-  const swarmOriginCoordId =
-    payload.swarmOriginCoordinatorId !== undefined
-      ? (payload.swarmOriginCoordinatorId || null)
-      : (existing?.swarm_origin_coordinator_id || null);
+    : null;
 
-  if (existing) {
-    const nextWorkingSince = existing.ui_bucket === "working" ? (existing.working_since || existing.updated_at || ts) : ts;
-    db.prepare(`
-      UPDATE threads SET
-        title = COALESCE(?, title),
-        description = COALESCE(?, description),
-        role = ?,
-        ui_bucket = 'working',
-        server_status = 'working',
-        pre_pause_bucket = NULL,
-        blocking_question = NULL,
-        blocking_is_error = 0,
-        conversation_id = COALESCE(?, conversation_id),
-        model = ?,
-        workspace_mode = ?,
-        repo_id = COALESCE(?, repo_id),
-        branch_name = COALESCE(?, branch_name),
-        worktree_path = COALESCE(?, worktree_path),
-        worktrees_json = ?,
-        owned_globs_json = COALESCE(?, owned_globs_json),
-        swarm_member_name = ?,
-        swarm_model = ?,
-        swarm_state = ?,
-        swarm_origin_coordinator_id = ?,
-        execution_backend = ?,
-        working_since = ?,
-        updated_at = ?
-      WHERE thread_id = ?
-    `).run(
-      payload.title || null,
-      payload.description || null,
-      role,
-      payload.conversationId || null,
-      model,
-      wsMode,
-      resolvedRepoId,
-      resolvedBranchName,
-      validatedWorktreePath,
-      mergedWorktreesJson,
-      Array.isArray(payload.ownedGlobs) ? JSON.stringify(payload.ownedGlobs) : null,
-      swarmMemberName,
-      swarmModel,
-      swarmState,
-      swarmOriginCoordId,
-      execBackend,
-      nextWorkingSince,
-      ts,
-      id
+  let prevBoundConvToClear = null;
+
+  swarmSync.runImmediateTx(db, () => {
+    const existing = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(id);
+    let rehomedSwarm = null;
+    if (payload.conversationId) {
+      const convOwner = db.prepare("SELECT * FROM threads WHERE conversation_id = ?").get(payload.conversationId);
+      if (convOwner && convOwner.thread_id !== id && /^swarm-[a-f0-9]{8}$/i.test(String(convOwner.thread_id))) {
+        rehomedSwarm = convOwner;
+        db.prepare("UPDATE threads SET conversation_id = NULL WHERE thread_id = ?").run(convOwner.thread_id);
+      }
+    }
+
+    const role = normalizeRole(payload.role || existing?.role || rehomedSwarm?.role || "implementer");
+    let mergedWorktreesMap = { ...preWorktreesMap };
+    if (existing?.worktrees_json) {
+      try {
+        const exMap = JSON.parse(existing.worktrees_json);
+        if (isPlainObject(exMap)) mergedWorktreesMap = { ...mergedWorktreesMap, ...exMap };
+      } catch {}
+    }
+    const firstPreEntry = Object.values(mergedWorktreesMap)[0] || null;
+    const validatedWorktreePath =
+      explicitValidatedWorktreePath || existing?.worktree_path || firstPreEntry?.worktreePath || null;
+    const wsMode =
+      payload.workspaceMode ||
+      (existing?.workspace_mode === "worktree" && validatedWorktreePath
+        ? "worktree"
+        : rehomedSwarm?.workspace_mode ||
+          existing?.workspace_mode ||
+          cfg?.orchestration?.defaultWorkspaceMode ||
+          "share");
+    const resolvedRepoId = payload.repoId || existing?.repo_id || firstPreEntry?.repoId || null;
+    const resolvedBranchName = payload.branchName || existing?.branch_name || firstPreEntry?.branchName || null;
+    const mergedWorktreesJson = JSON.stringify(mergedWorktreesMap);
+    const execBackend = payload.executionBackend
+      ? String(payload.executionBackend)
+      : rehomedSwarm
+        ? "swarm"
+        : existing?.execution_backend || "subagent";
+    const swarmMemberName =
+      payload.swarmMemberName !== undefined
+        ? payload.swarmMemberName || null
+        : existing?.swarm_member_name || rehomedSwarm?.swarm_member_name || null;
+    const swarmModel =
+      payload.swarmModel !== undefined
+        ? normalizeExplicitModel(payload.swarmModel)
+        : normalizeExplicitModel(existing?.swarm_model) || normalizeExplicitModel(rehomedSwarm?.swarm_model);
+    const model = resolveConfiguredThreadModel(cfg, role, payload.model, swarmModel, existing?.model);
+    const swarmState =
+      payload.swarmState !== undefined
+        ? payload.swarmState || null
+        : existing?.swarm_state || rehomedSwarm?.swarm_state || null;
+    const swarmOriginCoordId =
+      payload.swarmOriginCoordinatorId !== undefined
+        ? payload.swarmOriginCoordinatorId || null
+        : existing?.swarm_origin_coordinator_id || rehomedSwarm?.swarm_origin_coordinator_id || null;
+    const swarmLastSeq = Math.max(
+      Number(existing?.swarm_last_seq || 0),
+      Number(rehomedSwarm?.swarm_last_seq || 0)
     );
-  } else {
-    db.prepare(`
-      INSERT INTO threads (
-        thread_id, title, description, role, ui_bucket, server_status,
-        conversation_id, model, workspace_mode, repo_id, branch_name,
-        worktree_path, worktrees_json, owned_globs_json, swarm_member_name, swarm_model,
-        swarm_state, swarm_origin_coordinator_id, execution_backend,
-        created_at, updated_at, working_since
-      ) VALUES (?, ?, ?, ?, 'working', 'working', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      String(payload.title || "Worker Thread"),
-      String(payload.description || ""),
-      role,
-      payload.conversationId || null,
-      model,
-      wsMode,
-      resolvedRepoId,
-      resolvedBranchName || `project/${id}`,
-      validatedWorktreePath,
-      mergedWorktreesJson,
-      JSON.stringify(Array.isArray(payload.ownedGlobs) ? payload.ownedGlobs : []),
-      swarmMemberName,
-      swarmModel,
-      swarmState,
-      swarmOriginCoordId,
-      execBackend,
-      ts,
-      ts,
-      ts
+    const swarmHandledSeq = Math.max(
+      Number(existing?.swarm_handled_seq || 0),
+      Number(rehomedSwarm?.swarm_handled_seq || 0)
     );
-  }
-  if (existing && existing.conversation_id && payload.conversationId && existing.conversation_id !== payload.conversationId) {
-    removeConversationBinding(existing.conversation_id);
+    const swarmLastMessage = existing?.swarm_last_message || rehomedSwarm?.swarm_last_message || null;
+
+    if (existing) {
+      if (existing.conversation_id && payload.conversationId && existing.conversation_id !== payload.conversationId) {
+        prevBoundConvToClear = existing.conversation_id;
+      }
+      const nextWorkingSince =
+        existing.ui_bucket === "working"
+          ? existing.working_since || existing.updated_at || ts
+          : rehomedSwarm?.working_since || ts;
+      db.prepare(`
+        UPDATE threads SET
+          title = COALESCE(?, title),
+          description = COALESCE(?, description),
+          role = ?,
+          ui_bucket = 'working',
+          server_status = 'working',
+          pre_pause_bucket = NULL,
+          blocking_question = NULL,
+          blocking_is_error = 0,
+          conversation_id = COALESCE(?, conversation_id),
+          model = ?,
+          workspace_mode = ?,
+          repo_id = COALESCE(?, repo_id),
+          branch_name = COALESCE(?, branch_name),
+          worktree_path = COALESCE(?, worktree_path),
+          worktrees_json = ?,
+          owned_globs_json = COALESCE(?, owned_globs_json),
+          swarm_member_name = ?,
+          swarm_model = ?,
+          swarm_state = ?,
+          swarm_origin_coordinator_id = ?,
+          swarm_last_seq = ?,
+          swarm_handled_seq = ?,
+          swarm_last_message = COALESCE(?, swarm_last_message),
+          execution_backend = ?,
+          working_since = ?,
+          updated_at = ?
+        WHERE thread_id = ?
+      `).run(
+        payload.title || null,
+        payload.description || null,
+        role,
+        payload.conversationId || null,
+        model,
+        wsMode,
+        resolvedRepoId,
+        resolvedBranchName,
+        validatedWorktreePath,
+        mergedWorktreesJson,
+        Array.isArray(payload.ownedGlobs) ? JSON.stringify(payload.ownedGlobs) : null,
+        swarmMemberName,
+        swarmModel,
+        swarmState,
+        swarmOriginCoordId,
+        swarmLastSeq,
+        swarmHandledSeq,
+        swarmLastMessage,
+        execBackend,
+        nextWorkingSince,
+        ts,
+        id
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO threads (
+          thread_id, title, description, role, ui_bucket, server_status,
+          conversation_id, model, workspace_mode, repo_id, branch_name,
+          worktree_path, worktrees_json, owned_globs_json, swarm_member_name, swarm_model,
+          swarm_state, swarm_origin_coordinator_id, swarm_last_seq, swarm_handled_seq, swarm_last_message,
+          execution_backend, created_at, updated_at, working_since
+        ) VALUES (?, ?, ?, ?, 'working', 'working', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        String(payload.title || "Worker Thread"),
+        String(payload.description || ""),
+        role,
+        payload.conversationId || null,
+        model,
+        wsMode,
+        resolvedRepoId,
+        resolvedBranchName || `project/${id}`,
+        validatedWorktreePath,
+        mergedWorktreesJson,
+        JSON.stringify(Array.isArray(payload.ownedGlobs) ? payload.ownedGlobs : []),
+        swarmMemberName,
+        swarmModel,
+        swarmState,
+        swarmOriginCoordId,
+        swarmLastSeq,
+        swarmHandledSeq,
+        swarmLastMessage,
+        execBackend,
+        ts,
+        ts,
+        rehomedSwarm?.working_since || ts
+      );
+    }
+
+    if (rehomedSwarm) {
+      db.prepare("UPDATE hub_dispatches SET thread_id = ? WHERE thread_id = ?").run(id, rehomedSwarm.thread_id);
+      db.prepare("UPDATE pull_requests SET thread_id = ? WHERE thread_id = ?").run(id, rehomedSwarm.thread_id);
+      db.prepare("UPDATE library_items SET producer_thread_id = ? WHERE producer_thread_id = ?").run(id, rehomedSwarm.thread_id);
+      db.prepare("UPDATE scheduled_routines SET last_thread_id = ? WHERE last_thread_id = ?").run(id, rehomedSwarm.thread_id);
+      db.prepare("DELETE FROM threads WHERE thread_id = ?").run(rehomedSwarm.thread_id);
+    }
+  });
+
+  if (prevBoundConvToClear) {
+    removeConversationBinding(prevBoundConvToClear);
   }
   if (payload.conversationId) {
     syncConversationBinding(payload.conversationId, {
-      workspacePath: path.resolve(workspacePath),
+      workspacePath: resolveRealPathWithAncestor(workspacePath),
       role: "worker",
       threadId: id,
       projectId: cfg?.projectId || null
@@ -4345,7 +5187,7 @@ function rebalanceLibraryIndexing(workspacePath, { syncEmbeddings = false, force
   return { mode, totalTokens, threshold, activeModel };
 }
 
-function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relativePath, mimeType: providedMimeType, category = "input", sourceType = "upload", title, producerThreadId, allowLargeLocal = false, syncEmbeddings = false, overwriteExisting = false }) {
+function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relativePath, mimeType: providedMimeType, category = "input", sourceType = "upload", title, producerThreadId, allowLargeLocal = false, syncEmbeddings = false, overwriteExisting } = {}) {
   if (category !== "input" && category !== "output") {
     throw new Error(`Invalid category '${category}'. Must be 'input' or 'output'.`);
   }
@@ -4354,11 +5196,15 @@ function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relat
   const destDir = path.join(pDir, "library", subDir);
   fs.mkdirSync(destDir, { recursive: true });
   const realDestDir = resolveRealPathWithAncestor(destDir);
+  const realWs = resolveRealPathWithAncestor(workspacePath);
 
   let rawBuf;
   let initialRel;
   let inPlaceSource = false;
   let absSrc = null;
+  let originSourcePath = null;
+  let isWorkspaceSource = false;
+  let isBrainArtifactSource = false;
   const isBufferPayload = content !== undefined && content !== null;
   const explicitRel = relativePath !== undefined && relativePath !== null && String(relativePath).trim() !== ""
     ? String(relativePath)
@@ -4382,14 +5228,17 @@ function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relat
     }
     if (!fs.existsSync(absSrc)) throw new Error(`Source file not found: ${absSrc}`);
     const realSrc = resolveRealPathWithAncestor(absSrc);
+    originSourcePath = realSrc;
+    isWorkspaceSource = isPathInsideDir(realSrc, realWs, { allowEqual: false });
+    const brainRoot = resolveRealPathWithAncestor(path.join(getAppDataDir(), "brain"));
+    isBrainArtifactSource = isPathInsideDir(realSrc, brainRoot, { allowEqual: false });
     if (explicitRel !== null) {
       initialRel = sanitizeLibraryRelativePath(explicitRel);
     } else if (isPathInsideDir(realSrc, realDestDir, { allowEqual: false })) {
       inPlaceSource = true;
       initialRel = sanitizeLibraryRelativePath(path.relative(realDestDir, realSrc).split(path.sep).join("/"));
     } else {
-      const realWs = resolveRealPathWithAncestor(workspacePath);
-      if (isPathInsideDir(realSrc, realWs, { allowEqual: false })) {
+      if (isWorkspaceSource) {
         const wsRel = path.relative(realWs, realSrc).split(path.sep).join("/");
         initialRel = sanitizeLibraryRelativePath(wsRel);
       } else {
@@ -4454,7 +5303,63 @@ function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relat
     inPlaceSource = true;
   }
 
-  if (!inPlaceSource && !overwriteExisting) {
+  // If re-importing an external source file that was previously disambiguated under the same category, bind back to its existing row
+  if (
+    !inPlaceSource &&
+    originSourcePath &&
+    explicitRel === null &&
+    overwriteExisting !== false &&
+    !(existing && existing.origin_source_path && sameWorkspacePath(existing.origin_source_path, originSourcePath))
+  ) {
+    const byOrigin = db
+      .prepare("SELECT * FROM library_items WHERE category = ? AND origin_source_path IS NOT NULL ORDER BY updated_at DESC")
+      .all(category)
+      .find((r) => sameWorkspacePath(r.origin_source_path, originSourcePath));
+    if (byOrigin && byOrigin.rel_path.startsWith(`library/${subDir}/`)) {
+      const boundRel = byOrigin.rel_path.slice(`library/${subDir}/`.length);
+      if (boundRel) {
+        targetRel = boundRel;
+        destAbs = resolveSafeDest(targetRel);
+        relPath = byOrigin.rel_path;
+        existing = byOrigin;
+      }
+    }
+  }
+
+  const destIsDirectory = () => {
+    try {
+      return fs.existsSync(destAbs) && fs.lstatSync(destAbs).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
+  let shouldOverwriteInPlace = false;
+  if (!inPlaceSource && !hasParentFileConflict(destAbs) && !destIsDirectory()) {
+    if (overwriteExisting === true) {
+      shouldOverwriteInPlace = true;
+    } else if (overwriteExisting === undefined && originSourcePath) {
+      if (existing && existing.origin_source_path && sameWorkspacePath(existing.origin_source_path, originSourcePath)) {
+        shouldOverwriteInPlace = true;
+      } else if (isWorkspaceSource && (!existing || !existing.origin_source_path)) {
+        shouldOverwriteInPlace = true;
+      } else if (isBrainArtifactSource) {
+        const brainRoot = resolveRealPathWithAncestor(path.join(getAppDataDir(), "brain"));
+        if (
+          !existing ||
+          !existing.origin_source_path ||
+          isPathInsideDir(existing.origin_source_path, brainRoot, { allowEqual: false }) ||
+          isPathInsideDir(existing.origin_source_path, realDestDir, { allowEqual: false }) ||
+          existing.source_type === "thread_artifact" ||
+          existing.source_type === "coordinator_artifact"
+        ) {
+          shouldOverwriteInPlace = true;
+        }
+      }
+    }
+  }
+
+  if (!inPlaceSource && !shouldOverwriteInPlace) {
     const shortHash = digest.slice(0, 8);
     if (hasParentFileConflict(destAbs)) {
       const allParts = initialRel.split("/");
@@ -4580,47 +5485,75 @@ function ingestLibraryItem(workspacePath, { sourcePath, content, filename, relat
 
   if (extractedText !== null) {
     writeTextAtomic(getExtractedTextPath(workspacePath, itemId), extractedText);
+  } else if (existing && existing.sha256 !== digest) {
+    try {
+      const oldExtPath = getExtractedTextPath(workspacePath, itemId);
+      if (fs.existsSync(oldExtPath)) fs.unlinkSync(oldExtPath);
+    } catch {}
   }
 
-  // If updated content hash differs, clear stale chunks
-  if (existing && existing.sha256 !== digest) {
-    const oldChunks = db.prepare("SELECT chunk_id FROM library_chunks WHERE item_id = ?").all(itemId);
-    for (const oc of oldChunks) {
-      db.prepare("DELETE FROM library_chunks_fts WHERE chunk_id = ?").run(oc.chunk_id);
+  db.exec("BEGIN");
+  try {
+    // If updated content hash differs, clear stale chunks and FTS entries before re-indexing
+    if (existing && existing.sha256 !== digest) {
+      db.prepare("DELETE FROM library_chunks_fts WHERE item_id = ?").run(itemId);
+      const oldChunks = db.prepare("SELECT chunk_id FROM library_chunks WHERE item_id = ?").all(itemId);
+      for (const oc of oldChunks) {
+        db.prepare("DELETE FROM library_chunks_fts WHERE chunk_id = ?").run(oc.chunk_id);
+      }
+      db.prepare("DELETE FROM library_chunks WHERE item_id = ?").run(itemId);
     }
-    db.prepare("DELETE FROM library_chunks WHERE item_id = ?").run(itemId);
-  }
 
-  db.prepare(`
-    INSERT INTO library_items (
-      item_id, category, source_type, producer_thread_id, title, rel_path,
-      mime_type, byte_size, page_count, pdf_mode, token_count, sha256, index_status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-    ON CONFLICT(rel_path) DO UPDATE SET
-      title = excluded.title,
-      byte_size = excluded.byte_size,
-      page_count = excluded.page_count,
-      pdf_mode = excluded.pdf_mode,
-      token_count = excluded.token_count,
-      sha256 = excluded.sha256,
-      producer_thread_id = COALESCE(excluded.producer_thread_id, library_items.producer_thread_id),
-      updated_at = excluded.updated_at
-  `).run(
-    itemId,
-    category,
-    sourceType,
-    producerThreadId || null,
-    title || targetRel,
-    relPath,
-    mimeType,
-    rawBuf.length,
-    pageCount,
-    pdfMode,
-    tokenCount,
-    digest,
-    ts,
-    ts
-  );
+    const effectiveOriginSourcePath =
+      !shouldOverwriteInPlace && !inPlaceSource && existing?.origin_source_path
+        ? existing.origin_source_path
+        : originSourcePath;
+    const preferExcludedOrigin = shouldOverwriteInPlace || inPlaceSource ? 1 : 0;
+
+    db.prepare(`
+      INSERT INTO library_items (
+        item_id, category, source_type, producer_thread_id, title, rel_path, origin_source_path,
+        mime_type, byte_size, page_count, pdf_mode, token_count, sha256, index_status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+      ON CONFLICT(rel_path) DO UPDATE SET
+        source_type = excluded.source_type,
+        origin_source_path = CASE
+          WHEN ? = 1 THEN COALESCE(excluded.origin_source_path, library_items.origin_source_path)
+          ELSE COALESCE(library_items.origin_source_path, excluded.origin_source_path)
+        END,
+        title = excluded.title,
+        mime_type = excluded.mime_type,
+        byte_size = excluded.byte_size,
+        page_count = excluded.page_count,
+        pdf_mode = excluded.pdf_mode,
+        token_count = excluded.token_count,
+        sha256 = excluded.sha256,
+        index_status = CASE WHEN library_items.sha256 != excluded.sha256 THEN 'pending' ELSE library_items.index_status END,
+        producer_thread_id = COALESCE(excluded.producer_thread_id, library_items.producer_thread_id),
+        updated_at = excluded.updated_at
+    `).run(
+      itemId,
+      category,
+      sourceType,
+      producerThreadId || null,
+      title || targetRel,
+      relPath,
+      effectiveOriginSourcePath,
+      mimeType,
+      rawBuf.length,
+      pageCount,
+      pdfMode,
+      tokenCount,
+      digest,
+      ts,
+      ts,
+      preferExcludedOrigin
+    );
+    db.exec("COMMIT");
+  } catch (err) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw err;
+  }
 
   const indexState = rebalanceLibraryIndexing(workspacePath, { syncEmbeddings });
   return {
@@ -5453,21 +6386,30 @@ function defaultGhRunner(args, cwd) {
     cwd,
     encoding: "utf8",
     timeout: 8000,
+    env: { ...process.env, GH_PROMPT_DISABLED: "1" },
     stdio: ["ignore", "pipe", "ignore"]
   });
 }
 
 function defaultGhRunnerAsync(args, cwd) {
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       "gh",
       args,
-      { cwd, encoding: "utf8", timeout: 8000 },
+      {
+        cwd,
+        encoding: "utf8",
+        timeout: 8000,
+        env: { ...process.env, GH_PROMPT_DISABLED: "1" }
+      },
       (err, stdout) => {
         if (err) reject(err);
         else resolve(stdout);
       }
     );
+    try {
+      child.stdin?.end?.();
+    } catch {}
   });
 }
 
@@ -5892,15 +6834,18 @@ async function syncPullRequestsAsync(
   const updated = [];
 
   for (const repo of repos) {
-    try {
-      const listRaw = await ghRunner(GH_PR_LIST_ARGS, repo.local_path);
-      applyPrDiscovery(db, repo, threads, listRaw);
-    } catch {}
+    const repoExists = Boolean(repo.local_path && fs.existsSync(repo.local_path));
+    if (repoExists) {
+      try {
+        const listRaw = await ghRunner(GH_PR_LIST_ARGS, repo.local_path);
+        applyPrDiscovery(db, repo, threads, listRaw);
+      } catch {}
+    }
 
     const prs = db.prepare("SELECT * FROM pull_requests WHERE repo_id = ?").all(repo.repo_id);
     for (const pr of prs) {
       const currState = String(pr.state || "OPEN").toUpperCase();
-      if (currState === "MERGED" || currState === "CLOSED") {
+      if (currState === "MERGED" || currState === "CLOSED" || !repoExists) {
         updated.push(pr);
         continue;
       }
@@ -6594,44 +7539,202 @@ function computeSwarmCapability(workspacePath, { swarmState = null, cfg = null, 
   };
 }
 
-function buildFullWorkspaceSnapshot(workspacePath) {
+const COMPACT_MCP_RESOLVED_THREAD_CAP = 5;
+const COMPACT_MCP_ACTIVE_TELEMETRY_CAP = 3;
+const COMPACT_MCP_WRAPUP_MAX_CHARS = 600;
+const COMPACT_MCP_THREAD_DESC_MAX_CHARS = 240;
+
+function buildFullWorkspaceSnapshot(workspacePath, opts = {}) {
+  const compactMcp = Boolean(opts && opts.compactMcp);
   const reg = loadRegistry();
   const ws = resolveActiveWorkspace(workspacePath);
   if (!ws || !hasProjectInitialized(ws)) {
+    const allProjs = listProjects({ includeArchived: true }).projects;
     return {
       initialized: false,
-      projects: listProjects({ includeArchived: true }).projects,
+      projects: compactMcp
+        ? allProjs.map((p) => ({
+            projectId: p.projectId,
+            name: p.name,
+            workspacePath: p.workspacePath,
+            status: p.status,
+            starred: Boolean(p.starred),
+            isActive: Boolean(p.isActive),
+            coordinatorConversationId: p.coordinatorConversationId || null
+          }))
+        : allProjs,
       activeProjectId: reg.activeProjectId
     };
   }
   reconcileExpiredDispatches(ws);
   const syncRes = swarmSync.syncSwarmIntoProjectDb(ws);
-  const enrichedProjects = listProjects({ includeArchived: true }).projects;
+  const fullProjects = listProjects({ includeArchived: true }).projects;
   const cfg = loadProjectConfig(ws);
+  const enrichedProjects = compactMcp
+    ? fullProjects
+        .filter((p) => p.projectId === cfg?.projectId || p.isActive)
+        .concat(fullProjects.filter((p) => p.projectId !== cfg?.projectId && !p.isActive))
+        .slice(0, 5)
+        .map((p) => ({
+          projectId: p.projectId,
+          name: p.name,
+          status: p.status,
+          isActive: Boolean(p.isActive),
+          ...(p.coordinatorConversationId ? { coordinatorConversationId: p.coordinatorConversationId } : {})
+        }))
+    : fullProjects;
+  const compactCfg =
+    compactMcp && cfg
+      ? {
+          ...cfg,
+          goal:
+            typeof cfg.goal === "string" && cfg.goal.length > 1200
+              ? `${cfg.goal.slice(0, 1200)}… [truncated]`
+              : cfg.goal,
+          instructions:
+            typeof cfg.instructions === "string" && cfg.instructions.length > 1200
+              ? `${cfg.instructions.slice(0, 1200)}… [truncated in compact overview]`
+              : cfg.instructions
+        }
+      : cfg;
   const db = openProjectDb(ws);
   const { indexPath, topicsDir } = getMemoryPaths(ws);
   const memoryIndex = fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8") : "";
   const topicFiles = fs.existsSync(topicsDir)
-    ? fs.readdirSync(topicsDir).filter((f) => f.endsWith(".md")).sort().map((f) => ({
-        slug: f.replace(/\.md$/, ""),
-        filename: f,
-        content: fs.readFileSync(path.join(topicsDir, f), "utf8")
-      }))
+    ? fs
+        .readdirSync(topicsDir)
+        .filter((f) => f.endsWith(".md"))
+        .sort()
+        .map((f) => {
+          const slug = f.replace(/\.md$/, "");
+          const fullPath = path.join(topicsDir, f);
+          const raw = fs.readFileSync(fullPath, "utf8");
+          if (!compactMcp) {
+            return {
+              slug,
+              filename: f,
+              content: raw
+            };
+          }
+          let byteSize = Buffer.byteLength(raw, "utf8");
+          let mtimeIso = null;
+          try {
+            const st = fs.statSync(fullPath);
+            byteSize = st.size;
+            mtimeIso = new Date(st.mtimeMs).toISOString();
+          } catch {}
+          const titleMatch = raw.match(/^#\s+(.+)$/m);
+          const summaryMatch = raw.match(/^>\s*Summary:\s*(.+)$/m);
+          const updatedMatch = raw.match(/^>\s*Updated-(?:By-Thread:\s*\S+\s+at|At:)\s*(.+)$/m);
+          const fallbackSummary =
+            raw
+              .split(/\r?\n/)
+              .find((l) => l.trim() && !l.startsWith("#") && !l.startsWith(">"))
+              ?.trim() || "";
+          return {
+            slug,
+            filename: f,
+            title: titleMatch ? titleMatch[1].trim() : slug,
+            summary: (summaryMatch ? summaryMatch[1].trim() : fallbackSummary).slice(0, 200),
+            byteSize,
+            updatedAt: updatedMatch ? updatedMatch[1].trim() : mtimeIso
+          };
+        })
     : [];
 
-  const threads = db.prepare("SELECT * FROM threads ORDER BY updated_at DESC").all().map((t) => {
-    let worktrees = {};
-    try {
-      const parsedWt = JSON.parse(t.worktrees_json || "{}");
-      if (isPlainObject(parsedWt)) worktrees = parsedWt;
-    } catch {}
-    return {
-      ...t,
-      owned_globs: JSON.parse(t.owned_globs_json || "[]"),
-      live_telemetry: JSON.parse(t.live_telemetry_json || "[]"),
-      worktrees
-    };
-  });
+  const rawThreads = db.prepare("SELECT * FROM threads ORDER BY updated_at DESC").all();
+  const resolvedThreadCount = rawThreads.reduce((acc, t) => acc + (t.ui_bucket === "resolved" ? 1 : 0), 0);
+  let threads;
+  if (!compactMcp) {
+    threads = rawThreads.map((t) => {
+      let worktrees = {};
+      try {
+        const parsedWt = JSON.parse(t.worktrees_json || "{}");
+        if (isPlainObject(parsedWt)) worktrees = parsedWt;
+      } catch {}
+      return {
+        ...t,
+        owned_globs: JSON.parse(t.owned_globs_json || "[]"),
+        live_telemetry: JSON.parse(t.live_telemetry_json || "[]"),
+        worktrees
+      };
+    });
+  } else {
+    threads = [];
+    let resolvedIncluded = 0;
+    for (const t of rawThreads) {
+      let ownedGlobs = [];
+      try { ownedGlobs = JSON.parse(t.owned_globs_json || "[]"); } catch {}
+      if (t.ui_bucket === "resolved") {
+        if (resolvedIncluded >= COMPACT_MCP_RESOLVED_THREAD_CAP) continue;
+        resolvedIncluded++;
+        threads.push({
+          thread_id: t.thread_id,
+          title: t.title,
+          role: t.role,
+          ui_bucket: t.ui_bucket,
+          server_status: t.server_status,
+          ...(t.conversation_id ? { conversation_id: t.conversation_id } : {}),
+          ...(t.swarm_member_name ? { swarm_member_name: t.swarm_member_name } : {}),
+          execution_backend: t.execution_backend,
+          ...(ownedGlobs.length > 0 ? { owned_globs: ownedGlobs } : {}),
+          ...(t.last_summary ? { last_summary: String(t.last_summary).slice(0, 160) } : {}),
+          ...(t.pr_number ? { pr_number: t.pr_number, pr_url: t.pr_url, branch_name: t.branch_name } : {}),
+          resolved_at: t.resolved_at,
+          updated_at: t.updated_at
+        });
+      } else {
+        let worktrees = {};
+        try {
+          const parsedWt = JSON.parse(t.worktrees_json || "{}");
+          if (isPlainObject(parsedWt)) worktrees = parsedWt;
+        } catch {}
+        let parsedTelemetry = [];
+        try { parsedTelemetry = JSON.parse(t.live_telemetry_json || "[]"); } catch {}
+        const compactThread = {
+          thread_id: t.thread_id,
+          title: t.title,
+          ...(t.description
+            ? {
+                description:
+                  String(t.description).length > COMPACT_MCP_THREAD_DESC_MAX_CHARS
+                    ? `${String(t.description).slice(0, COMPACT_MCP_THREAD_DESC_MAX_CHARS)}…`
+                    : t.description
+              }
+            : {}),
+          role: t.role,
+          ui_bucket: t.ui_bucket,
+          server_status: t.server_status,
+          conversation_id: t.conversation_id || null,
+          model: t.model,
+          workspace_mode: t.workspace_mode,
+          ...(t.repo_id ? { repo_id: t.repo_id } : {}),
+          ...(t.branch_name ? { branch_name: t.branch_name } : {}),
+          ...(t.worktree_path ? { worktree_path: t.worktree_path } : {}),
+          ...(Object.keys(worktrees).length > 0 ? { worktrees } : {}),
+          owned_globs: ownedGlobs,
+          ...(t.blocking_question ? { blocking_question: t.blocking_question, blocking_is_error: t.blocking_is_error } : {}),
+          ...(t.last_summary ? { last_summary: String(t.last_summary).slice(0, 240) } : {}),
+          ...(t.swarm_member_name
+            ? {
+                swarm_member_name: t.swarm_member_name,
+                swarm_model: t.swarm_model,
+                swarm_state: t.swarm_state,
+                swarm_last_seq: t.swarm_last_seq,
+                swarm_handled_seq: t.swarm_handled_seq,
+                ...(t.swarm_last_message ? { swarm_last_message: String(t.swarm_last_message).slice(0, 200) } : {})
+              }
+            : {}),
+          ...(t.active_dispatch_id ? { active_dispatch_id: t.active_dispatch_id } : {}),
+          execution_backend: t.execution_backend,
+          live_telemetry: parsedTelemetry.slice(-COMPACT_MCP_ACTIVE_TELEMETRY_CAP),
+          telemetryCount: parsedTelemetry.length,
+          updated_at: t.updated_at
+        };
+        threads.push(compactThread);
+      }
+    }
+  }
   const dayStart = new Date();
   dayStart.setHours(0, 0, 0, 0);
   const todaySpawnCount = Number(
@@ -6656,22 +7759,78 @@ function buildFullWorkspaceSnapshot(workspacePath) {
     .all();
   const swarmRaw = syncRes?.swarm || swarmSync.readActiveSwarmState(ws);
   const wrapPath = path.join(getProjectDir(ws), "state", "wrapup_checkpoint.md");
+  const rawWrapup = fs.existsSync(wrapPath) ? fs.readFileSync(wrapPath, "utf8") : null;
+  const wrapupCheckpoint =
+    compactMcp && rawWrapup && rawWrapup.length > COMPACT_MCP_WRAPUP_MAX_CHARS
+      ? `${rawWrapup.slice(0, COMPACT_MCP_WRAPUP_MAX_CHARS)}\n… [truncated in compact overview; read ${wrapPath} for full checkpoint]`
+      : rawWrapup;
   const swarmCap = computeSwarmCapability(ws, { swarmState: swarmRaw, cfg, dbConn: db });
   const pendingDispatches = activeDispatches.filter((d) => d.status === "pending");
 
+  const coordConvId = cfg.coordinatorConversationId ? String(cfg.coordinatorConversationId).trim() : "";
+  const coordHookRow = coordConvId
+    ? db
+        .prepare("SELECT compaction_warned, last_invocation_num FROM session_hook_state WHERE conversation_id = ?")
+        .get(coordConvId)
+    : null;
+  const warnTier = Number(coordHookRow?.compaction_warned || 0);
+  const invocationCount = Number(coordHookRow?.last_invocation_num || 0);
+  let oversizedTranscript = false;
+  if (coordConvId) {
+    try {
+      const trPath = swarmSync.getTranscriptPath(getAppDataDir(), coordConvId);
+      if (trPath && fs.existsSync(trPath)) {
+        oversizedTranscript = fs.statSync(trPath).size > 450 * 1024;
+      }
+    } catch {}
+  }
+  let memMtimeMs = 0;
+  try {
+    if (fs.existsSync(indexPath)) {
+      memMtimeMs = fs.statSync(indexPath).mtimeMs;
+    }
+  } catch {}
+  const memoryStaleDays = memMtimeMs > 0 ? Math.max(0, Math.floor((Date.now() - memMtimeMs) / (86400 * 1000))) : 0;
+  const hasPostMemoryThreadActivity =
+    memMtimeMs > 0 &&
+    rawThreads.some((t) => t.ui_bucket !== "suggested" && Number(Date.parse(t.updated_at || "")) > memMtimeMs);
+  const coordinatorHealth = {
+    compactionWarned: warnTier > 0,
+    compactionWarnTier: warnTier,
+    invocationCount,
+    memoryStaleDays,
+    wrapupRecommended: Boolean(
+      warnTier > 0 || invocationCount >= 60 || oversizedTranscript || (memoryStaleDays >= 7 && hasPostMemoryThreadActivity)
+    )
+  };
+
   return {
     initialized: true,
+    ...(compactMcp ? { compactProjection: true, registeredProjectCount: fullProjects.length } : {}),
     workspacePath: ws,
     projects: enrichedProjects,
     activeProjectId: cfg.projectId,
-    config: cfg,
+    config: compactCfg,
+    coordinatorHealth,
     threads,
+    resolvedThreadCount,
+    ...(compactMcp ? { resolvedThreadsTruncated: resolvedThreadCount > COMPACT_MCP_RESOLVED_THREAD_CAP } : {}),
     todaySpawnCount,
     completedCoordinators,
     repositories,
     pullRequests,
     library: {
-      items: libraryItems,
+      items: compactMcp
+        ? libraryItems.map((it) => ({
+            item_id: it.item_id,
+            category: it.category,
+            source_type: it.source_type,
+            title: it.title,
+            rel_path: it.rel_path,
+            token_count: it.token_count,
+            index_status: it.index_status
+          }))
+        : libraryItems,
       totalTokens: totalLibraryTokens,
       threshold: cfg.memory.autoPinLibraryTokenThreshold,
       mode: totalLibraryTokens < cfg.memory.autoPinLibraryTokenThreshold ? "pinned" : "contextual_rag",
@@ -6680,10 +7839,14 @@ function buildFullWorkspaceSnapshot(workspacePath) {
       totalChunkCount
     },
     memory: {
-      indexContent: memoryIndex,
+      indexContent:
+        compactMcp && memoryIndex.length > 2000
+          ? `${memoryIndex.slice(0, 2000)}\n… [truncated in compact overview; read .agy-project/memory/MEMORY.md for full index]`
+          : memoryIndex,
       lineCount: memoryIndex ? memoryIndex.split(/\r?\n/).length : 0,
       charCount: memoryIndex.length,
       topics: topicFiles,
+      ...(compactMcp ? { topicBodiesOmitted: true } : {}),
       accountMemoryPath: getAccountMemoryPath()
     },
     routines,
@@ -6700,7 +7863,16 @@ function buildFullWorkspaceSnapshot(workspacePath) {
       pendingDispatches
     },
     dispatches: activeDispatches,
-    wrapupCheckpoint: fs.existsSync(wrapPath) ? fs.readFileSync(wrapPath, "utf8") : null
+    wrapupCheckpoint,
+    ...(compactMcp && rawWrapup
+      ? {
+          wrapupCheckpointMeta: {
+            path: wrapPath,
+            byteSize: Buffer.byteLength(rawWrapup, "utf8"),
+            truncated: rawWrapup.length > COMPACT_MCP_WRAPUP_MAX_CHARS
+          }
+        }
+      : {})
   };
 }
 
@@ -6719,8 +7891,12 @@ module.exports = {
   CANONICAL_DISPATCH_MARKER_RE,
   formatDispatchMarker,
   parseDispatchMarker,
+  extractExplicitBriefThreadIds,
+  parseExplicitBriefThreadId,
+  findPlanThreadIdForMember,
   normalizeRole,
   isMutatingRole,
+  inferSwarmRole,
   normalizeExplicitModel,
   getRoleModelOverride,
   resolveConfiguredThreadModel,
@@ -6746,9 +7922,13 @@ module.exports = {
   withRegistryLock,
   updateRegistry,
   selectProject,
+  unregisterProject,
   hasRegistryBoundMapOnDisk,
   syncConversationBinding,
   removeConversationBinding,
+  resolveRealPathWithAncestor,
+  pathsEqual,
+  sameWorkspacePath,
   isPathInsideDir,
   isBlockedSensitiveSourcePath,
   listProjects,
@@ -6759,6 +7939,13 @@ module.exports = {
   updateProjectSettings,
   validateInstructions,
   openProjectDb,
+  checkpointAllDbs,
+  closeAllDbs,
+  pruneStaleBoundConversations,
+  pruneStaleSidecarEvents,
+  sweepStaleIdleThreads,
+  CODE_WORKSPACE_MANIFESTS,
+  isCodeWorkspace,
   resolveSessionBinding,
   resolveActiveWorkspace,
   getMemoryPaths,
@@ -6773,6 +7960,7 @@ module.exports = {
   detectRepoRuleFiles,
   computeRepoRulesEtag,
   bindRepository,
+  bindRepositoryAsync,
   unbindRepository,
   manageWorktree,
   ensureThreadWorktreeIfNeeded,

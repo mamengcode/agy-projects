@@ -65,7 +65,34 @@ function safeInlineJson(val) {
     .replace(/\u2029/g, "\\u2029");
 }
 
+const MAX_SSE_CLIENTS = 8;
+const SSE_EVICT_RETRY_MS = 30000;
 const sseClients = new Set();
+
+function removeSseClient(client, { endResponse = false, evicted = false } = {}) {
+  if (!client) return;
+  if (client.keepAlive) {
+    clearInterval(client.keepAlive);
+    client.keepAlive = null;
+  }
+  sseClients.delete(client);
+  const resObj = client && client.res ? client.res : client;
+  if (endResponse && resObj && !resObj.destroyed && !resObj.writableEnded) {
+    if (evicted) {
+      try {
+        resObj.write(
+          `event: evicted\nretry: ${SSE_EVICT_RETRY_MS}\ndata: ${JSON.stringify({
+            reason: "max_clients_exceeded",
+            retryAfterMs: SSE_EVICT_RETRY_MS
+          })}\n\n`
+        );
+      } catch {}
+    }
+    try {
+      resObj.end();
+    } catch {}
+  }
+}
 // Map<"workspacePath::threadId", ChildProcess>
 const activeHeadlessProcs = new Map();
 const cancelledHeadlessProcs = new WeakSet();
@@ -479,6 +506,13 @@ function decodeHeaderText(raw) {
 
 function readBinaryRequestBody(req, maxBytes = MAX_UPLOAD_FILE_BYTES) {
   return new Promise((resolve, reject) => {
+    if (req.aborted || (req.destroyed && !req.complete)) {
+      const err = new Error("Request aborted by client.");
+      err.code = "ECONNRESET";
+      err.statusCode = 499;
+      reject(err);
+      return;
+    }
     const chunks = [];
     let total = 0;
     let settled = false;
@@ -487,6 +521,8 @@ function readBinaryRequestBody(req, maxBytes = MAX_UPLOAD_FILE_BYTES) {
       req.off("data", onData);
       req.off("end", onEnd);
       req.off("error", onError);
+      req.off("aborted", onAborted);
+      req.off("close", onClose);
     };
 
     const onData = (chunk) => {
@@ -522,14 +558,39 @@ function readBinaryRequestBody(req, maxBytes = MAX_UPLOAD_FILE_BYTES) {
       reject(err);
     };
 
+    const onAborted = () => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      const err = new Error("Request aborted by client.");
+      err.code = "ECONNRESET";
+      err.statusCode = 499;
+      reject(err);
+    };
+
+    const onClose = () => {
+      if (settled || req.complete) return;
+      onAborted();
+    };
+
     req.on("data", onData);
     req.on("end", onEnd);
     req.on("error", onError);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
   });
 }
 
 function readRequestBody(req, maxBytes = 48 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
+    if (req.aborted || (req.destroyed && !req.complete)) {
+      const err = new Error("Request aborted by client.");
+      err.code = "ECONNRESET";
+      err.statusCode = 499;
+      reject(err);
+      return;
+    }
     const chunks = [];
     let total = 0;
     let settled = false;
@@ -538,6 +599,8 @@ function readRequestBody(req, maxBytes = 48 * 1024 * 1024) {
       req.off("data", onData);
       req.off("end", onEnd);
       req.off("error", onError);
+      req.off("aborted", onAborted);
+      req.off("close", onClose);
     };
 
     const onData = (chunk) => {
@@ -576,9 +639,27 @@ function readRequestBody(req, maxBytes = 48 * 1024 * 1024) {
       reject(err);
     };
 
+    const onAborted = () => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      const err = new Error("Request aborted by client.");
+      err.code = "ECONNRESET";
+      err.statusCode = 499;
+      reject(err);
+    };
+
+    const onClose = () => {
+      if (settled || req.complete) return;
+      onAborted();
+    };
+
     req.on("data", onData);
     req.on("end", onEnd);
     req.on("error", onError);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
   });
 }
 
@@ -796,7 +877,15 @@ function collectDiagnostics(workspacePath) {
     })()
   };
 
-  return { plugins, connectors, secretRefs };
+  return {
+    plugins,
+    connectors,
+    secretRefs,
+    sse: {
+      activeClients: sseClients.size,
+      maxClients: MAX_SSE_CLIENTS
+    }
+  };
 }
 
 function buildDaemonStateSnapshot(workspacePath) {
@@ -816,11 +905,11 @@ function buildDaemonStateSnapshot(workspacePath) {
   return snap;
 }
 
-function broadcastSnapshot(workspacePath) {
-  bumpStateVersion();
+function broadcastSnapshot(workspacePath, { skipVersionBump = false } = {}) {
+  if (!skipVersionBump) bumpStateVersion();
   if (sseClients.size === 0) return;
   try {
-    const targetWs = workspacePath ? path.resolve(workspacePath) : null;
+    const targetWs = workspacePath ? db.resolveRealPathWithAncestor(workspacePath) : null;
     const frameByKey = new Map();
     const getFrameForWs = (wsPath) => {
       const key = wsPath || "__default__";
@@ -833,29 +922,35 @@ function broadcastSnapshot(workspacePath) {
 
     for (const client of Array.from(sseClients)) {
       const resObj = client && client.res ? client.res : client;
+      if (!resObj || resObj.destroyed || resObj.writableEnded) {
+        removeSseClient(client);
+        continue;
+      }
       const clientWs = client && client.workspacePath ? client.workspacePath : null;
       let frame;
       if (!clientWs) {
         // Unpinned clients follow the active project (same semantics as GET /api/state)
         frame = getFrameForWs(undefined);
       } else {
-        if (targetWs && clientWs !== targetWs) continue;
+        if (targetWs && !db.sameWorkspacePath(clientWs, targetWs)) continue;
         frame = getFrameForWs(clientWs);
       }
       try {
         resObj.write(frame);
       } catch {
-        sseClients.delete(client);
+        removeSseClient(client, { endResponse: true });
       }
     }
   } catch {}
 }
 
 function cancelHeadlessTasksForWorkspace(workspacePath) {
-  const absWs = path.resolve(workspacePath);
+  const absWs = db.resolveRealPathWithAncestor(workspacePath);
   let cancelled = 0;
   for (const [key, proc] of activeHeadlessProcs.entries()) {
-    if (key.startsWith(`${absWs}::`)) {
+    const sepIdx = key.lastIndexOf("::");
+    const keyWs = sepIdx > 0 ? key.slice(0, sepIdx) : "";
+    if (keyWs && db.sameWorkspacePath(keyWs, absWs)) {
       cancelledHeadlessProcs.add(proc);
       try {
         proc.kill("SIGTERM");
@@ -868,7 +963,7 @@ function cancelHeadlessTasksForWorkspace(workspacePath) {
 }
 
 function cancelSingleHeadlessTask(workspacePath, threadId) {
-  const key = `${path.resolve(workspacePath)}::${threadId}`;
+  const key = `${db.resolveRealPathWithAncestor(workspacePath)}::${threadId}`;
   const proc = activeHeadlessProcs.get(key);
   if (!proc) return false;
   cancelledHeadlessProcs.add(proc);
@@ -880,7 +975,7 @@ function cancelSingleHeadlessTask(workspacePath, threadId) {
 }
 
 function spawnHeadlessSdkWorker(workspacePath, { threadId, mode = "readonly", cwd, prompt }) {
-  const absWs = path.resolve(workspacePath);
+  const absWs = db.resolveRealPathWithAncestor(workspacePath);
   const key = `${absWs}::${threadId}`;
   if (activeHeadlessProcs.has(key)) return { started: false, reason: "already_running" };
 
@@ -1234,41 +1329,19 @@ async function runPrAutoFixTick() {
   }
 }
 
-function runStaleIdleSweep() {
+function runStaleIdleSweep(opts = {}) {
+  const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
   const reg = db.loadRegistry();
-  const nowMs = Date.now();
   for (const p of reg.projects) {
-    if (!db.hasProjectInitialized(p.workspacePath)) continue;
-    const cfg = db.loadProjectConfig(p.workspacePath);
-    if (!cfg || cfg.status !== "active") continue;
-    const days = Number(cfg.orchestration?.idleAutoResolveDays || 7);
-    const cutoffIso = new Date(nowMs - days * 86400 * 1000).toISOString();
-    const sql = db.openProjectDb(p.workspacePath);
-    // Parked waiting Swarm workers (ui_bucket = 'idle' AND swarm_state = 'waiting') remain asleep until explicitly killed or resolved past idleAutoResolveDays
-    const stale = sql
-      .prepare("SELECT thread_id, worktree_path, repo_id, execution_backend, swarm_state FROM threads WHERE ui_bucket = 'idle' AND updated_at <= ?")
-      .all(cutoffIso);
-    for (const t of stale) {
-      db.updateThreadState(p.workspacePath, {
-        threadId: t.thread_id,
-        uiBucket: "resolved",
-        summary: `Auto-resolved after ${days} days idle.`
-      });
-      const isAsleepSwarm = t.execution_backend === "swarm" && (t.swarm_state || "") === "waiting";
-      if (t.worktree_path && !isAsleepSwarm) {
-        try { db.manageWorktree(p.workspacePath, { action: "cleanup", threadId: t.thread_id }); } catch {}
-      }
+    if (!p?.workspacePath || !db.hasProjectInitialized(p.workspacePath)) continue;
+    const sweepRes = db.sweepStaleIdleThreads(p.workspacePath, { nowMs });
+    if (sweepRes.resolvedCount > 0 || sweepRes.cleanedWorktreeCount > 0) {
+      broadcastSnapshot(p.workspacePath);
     }
-    const lingeringResolved = sql
-      .prepare(
-        "SELECT thread_id, worktree_path, worktrees_json, repo_id FROM threads WHERE ui_bucket = 'resolved' AND (worktree_path IS NOT NULL OR worktrees_json NOT IN ('', '{}')) AND NOT (execution_backend = 'swarm' AND COALESCE(swarm_state, '') = 'waiting')"
-      )
-      .all();
-    for (const t of lingeringResolved) {
-      try { db.manageWorktree(p.workspacePath, { action: "cleanup", threadId: t.thread_id }); } catch {}
-    }
-    if (stale.length > 0 || lingeringResolved.length > 0) broadcastSnapshot(p.workspacePath);
   }
+  try { db.pruneStaleBoundConversations(null, 7, { nowMs }); } catch {}
+  try { db.pruneStaleSidecarEvents(7, { nowMs, eventsDir: opts.eventsDir || null }); } catch {}
+  try { db.checkpointAllDbs(); } catch {}
 }
 
 setInterval(runCronTick, 30 * 1000).unref();
@@ -1529,6 +1602,13 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && pathname === "/api/events") {
       const sseWs = parsedUrl.searchParams.get("workspacePath") || undefined;
       const snap = buildDaemonStateSnapshot(sseWs);
+      // Cap active SSE streams so persistent EventSource/fetch connections can never
+      // exhaust Chromium's 6-connection-per-origin HTTP/1.1 pool and stall POST API calls.
+      while (sseClients.size >= MAX_SSE_CLIENTS) {
+        const oldest = sseClients.values().next().value;
+        if (!oldest) break;
+        removeSseClient(oldest, { endResponse: true, evicted: true });
+      }
       res.socket?.setNoDelay?.(true);
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -1537,17 +1617,44 @@ const server = http.createServer(async (req, res) => {
         "X-Accel-Buffering": "no",
         ...BASE_SECURITY_HEADERS
       });
-      const sseClient = { res, workspacePath: sseWs ? path.resolve(sseWs) : null };
+      const sseClient = {
+        res,
+        workspacePath: sseWs ? db.resolveRealPathWithAncestor(sseWs) : null,
+        keepAlive: null
+      };
+      const onDisconnect = () => {
+        removeSseClient(sseClient);
+      };
+      req.on("close", onDisconnect);
+      res.on("close", onDisconnect);
+      res.on("error", onDisconnect);
+
+      if (res.destroyed || res.writableEnded) {
+        onDisconnect();
+        return;
+      }
+
       sseClients.add(sseClient);
-      res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+      try {
+        res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+      } catch {
+        removeSseClient(sseClient, { endResponse: true });
+        return;
+      }
+
       const keepAlive = setInterval(() => {
-        try { res.write(": ping\n\n"); } catch {}
+        if (res.destroyed || res.writableEnded) {
+          removeSseClient(sseClient);
+          return;
+        }
+        try {
+          res.write(": ping\n\n");
+        } catch {
+          removeSseClient(sseClient, { endResponse: true });
+        }
       }, 20000);
       keepAlive.unref?.();
-      req.on("close", () => {
-        clearInterval(keepAlive);
-        sseClients.delete(sseClient);
-      });
+      sseClient.keepAlive = keepAlive;
       return;
     }
 
@@ -1858,6 +1965,27 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, db.buildFullWorkspaceSnapshot(sel.workspacePath));
       } catch {
         return sendJson(res, 404, { error: "Project not found" });
+      }
+    }
+
+    if (pathname === "/api/projects/unregister") {
+      const projectId = body.projectId ? String(body.projectId).trim() : null;
+      const workspacePath = body.workspacePath ? String(body.workspacePath).trim() : null;
+      if (!projectId && !workspacePath) {
+        return sendJson(res, 400, { error: "projectId or workspacePath is required" });
+      }
+      try {
+        const out = db.unregisterProject({ projectId, workspacePath });
+        if (out.unregistered?.workspacePath) {
+          cancelHeadlessTasksForWorkspace(out.unregistered.workspacePath);
+        }
+        broadcastSnapshot(undefined);
+        return sendJson(res, 200, {
+          ...out,
+          ...db.listProjects({ includeArchived: true })
+        });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 404, { error: err?.message || "Project not found" });
       }
     }
 
@@ -2602,9 +2730,23 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/repos/bind") {
-      const repo = db.bindRepository(ws, body);
-      broadcastSnapshot(ws);
-      return sendJson(res, 200, { repository: repo });
+      let repo;
+      try {
+        repo = await db.bindRepositoryAsync(ws, body);
+      } catch (err) {
+        if (err && typeof err === "object" && !err.statusCode) {
+          err.statusCode = 500;
+        }
+        throw err;
+      }
+      bumpStateVersion();
+      sendJson(res, 200, { repository: repo });
+      setImmediate(() => {
+        try {
+          broadcastSnapshot(ws, { skipVersionBump: true });
+        } catch {}
+      });
+      return;
     }
 
     if (pathname === "/api/repos/unbind") {
@@ -2839,9 +2981,12 @@ const server = http.createServer(async (req, res) => {
 
     return sendJson(res, 404, { error: `Unknown endpoint: ${pathname}` });
   } catch (err) {
+    if (res.destroyed || res.writableEnded) return;
     const statusCode = (err && err.statusCode) || 400;
     if (statusCode === 413 || !req.complete) {
-      res.setHeader("Connection", "close");
+      if (!res.headersSent) {
+        try { res.setHeader("Connection", "close"); } catch {}
+      }
       sendJson(res, statusCode, {
         error: err.message || (statusCode === 413 ? "Payload too large" : String(err))
       });
@@ -2882,9 +3027,13 @@ server.listen(PORT, HOST, () => {
 
 for (const sig of ["SIGTERM", "SIGINT"]) {
   process.on(sig, () => {
+    for (const client of Array.from(sseClients)) {
+      removeSseClient(client, { endResponse: true });
+    }
     for (const proc of activeHeadlessProcs.values()) {
       try { proc.kill("SIGTERM"); } catch {}
     }
+    try { db.closeAllDbs(); } catch {}
     process.exit(0);
   });
 }

@@ -68,10 +68,10 @@ test("Project lifecycle, registry, workspace resolution (GAP-04), and settings/m
   });
 
   await t.test("resolveActiveWorkspace strictly enforces explicit workspacePath and projectId (GAP-04)", () => {
-    assert.equal(db.resolveActiveWorkspace(wsA), path.resolve(wsA));
-    assert.equal(db.resolveActiveWorkspace(wsA, pidA), path.resolve(wsA));
-    assert.equal(db.resolveActiveWorkspace(undefined, pidB), path.resolve(wsB));
-    assert.equal(db.resolveActiveWorkspace(), path.resolve(wsA));
+    assert.equal(db.resolveActiveWorkspace(wsA), db.resolveRealPathWithAncestor(wsA));
+    assert.equal(db.resolveActiveWorkspace(wsA, pidA), db.resolveRealPathWithAncestor(wsA));
+    assert.equal(db.resolveActiveWorkspace(undefined, pidB), db.resolveRealPathWithAncestor(wsB));
+    assert.equal(db.resolveActiveWorkspace(), db.resolveRealPathWithAncestor(wsA));
 
     assert.throws(
       () => db.resolveActiveWorkspace(wsUninit),
@@ -180,7 +180,7 @@ test("Project lifecycle, registry, workspace resolution (GAP-04), and settings/m
     assert.equal(regB.coordinatorConversationId, sharedCoord);
     const binding = db.resolveSessionBinding(sharedCoord, []);
     assert.equal(binding.bound, true);
-    assert.equal(binding.workspacePath, path.resolve(wsB));
+    assert.equal(binding.workspacePath, db.resolveRealPathWithAncestor(wsB));
 
     // Creating Project C with same coordinatorConversationId clears Project B too
     const wsC = env.makeWorkspace("proj-c");
@@ -201,5 +201,133 @@ test("Project lifecycle, registry, workspace resolution (GAP-04), and settings/m
       () => db.updateProjectSettings(wsGit, { defaultWorkspaceMode: "invalid-mode" }),
       /Invalid defaultWorkspaceMode/
     );
+  });
+
+  await t.test("P1-4: canonicalizes symlinked & case-mismatched workspacePath across createProject, saveProjectConfig, selectProject, unregisterProject, and resolveActiveWorkspace", () => {
+    const mixedWs = env.makeWorkspace("MixedCaseParent/SchoolResearch");
+    const canonicalWs = fs.realpathSync.native(mixedWs);
+    const altCaseWs =
+      process.platform === "darwin" || process.platform === "win32"
+        ? path.join(path.dirname(path.dirname(canonicalWs)), "mixedcaseparent", "schoolresearch")
+        : mixedWs; // on Linux, exercises symlink canonicalization if tmpdir has symlinks
+
+    // 1. createProject canonicalizes even when given non-canonical / wrong-case path
+    const created = db.createProject({
+      name: "School Research",
+      workspacePath: altCaseWs,
+      coordinatorConversationId: "coord-case-p14"
+    });
+    assert.equal(created.workspacePath, canonicalWs);
+    const pid = created.config.projectId;
+    const reg1 = db.loadRegistry();
+    const entry1 = reg1.projects.find((p) => p.projectId === pid);
+    assert.equal(entry1.workspacePath, canonicalWs);
+    assert.equal(reg1.boundConversations["coord-case-p14"].workspacePath, canonicalWs);
+
+    // 2. Simulate legacy lowercase registry entry (e.g. /Users/.../code/mv-sunnyvale-schools)
+    const legacyLowerWs =
+      process.platform === "darwin" || process.platform === "win32"
+        ? path.join(path.dirname(path.dirname(canonicalWs)), "mixedcaseparent", "schoolresearch")
+        : canonicalWs;
+    db.updateRegistry((reg) => {
+      const target = reg.projects.find((p) => p.projectId === pid);
+      target.workspacePath = legacyLowerWs;
+      reg.boundConversations["coord-case-p14"].workspacePath = legacyLowerWs;
+    });
+
+    // resolveActiveWorkspace matches legacy registry entry + explicit canonical path without PROJECT_WORKSPACE_MISMATCH
+    assert.equal(db.resolveActiveWorkspace(canonicalWs, pid), canonicalWs);
+    assert.equal(db.resolveActiveWorkspace(altCaseWs, pid), canonicalWs);
+    assert.equal(db.resolveActiveWorkspace(undefined, pid), canonicalWs);
+
+    // selectProject matches by canonical or inverted-case workspacePath and heals registry workspacePath
+    const sel = db.selectProject({ workspacePath: canonicalWs });
+    assert.equal(sel.selected.projectId, pid);
+    assert.equal(sel.workspacePath, canonicalWs);
+    assert.equal(db.loadRegistry().projects.find((p) => p.projectId === pid).workspacePath, canonicalWs);
+
+    // saveProjectConfig with inverted-case path updates in place (zero duplicate registry entries)
+    const beforeCount = db.loadRegistry().projects.length;
+    const cfg = db.loadProjectConfig(altCaseWs);
+    cfg.goal = "Updated via alt case";
+    db.saveProjectConfig(altCaseWs, cfg);
+    const afterReg = db.loadRegistry();
+    assert.equal(afterReg.projects.length, beforeCount);
+    assert.equal(afterReg.projects.find((p) => p.projectId === pid).workspacePath, canonicalWs);
+
+    // unregisterProject matches case-insensitively and prunes boundConversations
+    db.updateRegistry((reg) => {
+      const target = reg.projects.find((p) => p.projectId === pid);
+      target.workspacePath = legacyLowerWs;
+      reg.boundConversations["worker-case-p14"] = {
+        workspacePath: legacyLowerWs,
+        role: "worker",
+        threadId: "t-case-1",
+        projectId: null
+      };
+    });
+    const unreg = db.unregisterProject({ workspacePath: canonicalWs });
+    assert.equal(unreg.ok, true);
+    assert.equal(unreg.unregistered.projectId, pid);
+    assert.equal(Boolean(db.loadRegistry().boundConversations["coord-case-p14"]), false);
+    assert.equal(Boolean(db.loadRegistry().boundConversations["worker-case-p14"]), false);
+
+    // 3. resolveRealPathWithAncestor handles non-existent child under case-mismatched parent, symlinked parent, and blocks dangling symlink escapes
+    const nonExistentChild = db.resolveRealPathWithAncestor(path.join(altCaseWs, "NotCreatedYet", "NewFile.ts"));
+    assert.equal(nonExistentChild, path.join(canonicalWs, "NotCreatedYet", "NewFile.ts"));
+
+    const symParent = path.join(env.tmpRoot, "sym-to-mixed-ws");
+    fs.symlinkSync(canonicalWs, symParent);
+    assert.equal(
+      db.resolveRealPathWithAncestor(path.join(symParent, "future-dir", "doc.md")),
+      path.join(canonicalWs, "future-dir", "doc.md")
+    );
+    assert.equal(db.isPathInsideDir(path.join(symParent, "future-dir", "doc.md"), canonicalWs), true);
+
+    const outsideNonExistent = path.join(env.tmpRoot, "outside-sandbox-secret", "nonexistent");
+    const danglingAbs = path.join(canonicalWs, "dangling-abs");
+    const danglingRel = path.join(canonicalWs, "dangling-rel");
+    fs.symlinkSync(outsideNonExistent, danglingAbs);
+    fs.symlinkSync("../../../outside-sandbox-secret/nonexistent", danglingRel);
+    assert.equal(db.isPathInsideDir(path.join(danglingAbs, "escape.txt"), canonicalWs), false);
+    assert.equal(db.isPathInsideDir(danglingAbs, canonicalWs), false);
+    assert.equal(db.isPathInsideDir(path.join(danglingRel, "escape.txt"), canonicalWs), false);
+
+    // Symlink cycle cap fails closed without infinite recursion
+    const loopA = path.join(canonicalWs, "loop-a");
+    const loopB = path.join(canonicalWs, "loop-b");
+    fs.symlinkSync(loopB, loopA);
+    fs.symlinkSync(loopA, loopB);
+    assert.equal(db.isPathInsideDir(path.join(loopA, "file.txt"), canonicalWs), false);
+  });
+
+  await t.test("P3-2: workspace-aware Day-1 suggested threads (1 generic doc survey for non-code workspaces vs 2 repo/CI threads for code workspaces)", () => {
+    // 1. Plain non-code workspace (e.g. apartment search / documents folder)
+    const wsDocs = env.makeWorkspace("housing-for-school");
+    fs.writeFileSync(path.join(wsDocs, "lease-notes.md"), "# Apartment Notes\n", "utf8");
+    assert.equal(db.isCodeWorkspace(wsDocs), false);
+    db.createProject({ name: "Housing for School", workspacePath: wsDocs });
+    const docsThreads = db.openProjectDb(wsDocs).prepare("SELECT * FROM threads ORDER BY created_at ASC").all();
+    assert.equal(docsThreads.length, 1, "Non-code workspace must seed 1 generic document survey thread");
+    assert.equal(docsThreads[0].title, "Survey workspace documents & seed MEMORY.md");
+    assert.equal(docsThreads[0].role, "explorer");
+    assert.equal(docsThreads[0].ui_bucket, "suggested");
+
+    // 2. Git repository workspace -> 2 software explorer threads
+    const wsGitCode = env.makeGitRepo("git-code-proj");
+    assert.equal(db.isCodeWorkspace(wsGitCode), true);
+    db.createProject({ name: "Git Code Proj", workspacePath: wsGitCode });
+    const gitThreads = db.openProjectDb(wsGitCode).prepare("SELECT * FROM threads ORDER BY created_at ASC").all();
+    assert.equal(gitThreads.length, 2, "Git code workspace must seed 2 software/CI explorer threads");
+    assert.ok(gitThreads.some((th) => th.title.includes("Map repository architecture")));
+    assert.ok(gitThreads.some((th) => th.title.includes("Audit build, lint, typecheck & CI workflows")));
+
+    // 3. Manifest-only code workspace (no .git yet, e.g. pyproject.toml / package.json) -> 2 software explorer threads
+    const wsManifest = env.makeWorkspace("python-manifest-proj");
+    fs.writeFileSync(path.join(wsManifest, "pyproject.toml"), '[project]\nname = "quantile"\n', "utf8");
+    assert.equal(db.isCodeWorkspace(wsManifest), true);
+    db.createProject({ name: "Quantile Manifest Proj", workspacePath: wsManifest });
+    const manifestThreads = db.openProjectDb(wsManifest).prepare("SELECT * FROM threads").all();
+    assert.equal(manifestThreads.length, 2, "Manifest code workspace must seed 2 software/CI explorer threads");
   });
 });

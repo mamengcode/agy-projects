@@ -1068,10 +1068,33 @@ console.log(JSON.stringify({ ok: true }));
       });
       assert.equal(r413Header.status, 413, `Expected 413 for oversized Content-Length, got ${r413Header.status}: ${r413Header.body}`);
 
-      // Early 413 abort via chunked streaming exceeding 45 MB
+      // Early 413 abort via chunked streaming exceeding 45 MB (hardened with 5s timeout & early-response socket cleanup)
       const r413Stream = await new Promise((resolve, reject) => {
-        let resolved = false;
-        const req = http.request(
+        let settled = false;
+        let stopPushing = false;
+        let sawStatus = 0;
+        let sawBody = "";
+        let req = null;
+
+        const finish = (err, val) => {
+          if (settled) return;
+          settled = true;
+          stopPushing = true;
+          clearTimeout(failTimer);
+          try { req?.destroy(); } catch {}
+          if (err) reject(err);
+          else resolve(val);
+        };
+
+        const failTimer = setTimeout(() => {
+          if (sawStatus) {
+            finish(null, { status: sawStatus, body: sawBody });
+          } else {
+            finish(new Error("Timed out after 5s waiting for 413 chunked stream response"));
+          }
+        }, 5000);
+
+        req = http.request(
           {
             hostname: "127.0.0.1",
             port: daemon.port,
@@ -1086,29 +1109,45 @@ console.log(JSON.stringify({ ok: true }));
             }
           },
           (res) => {
-            let body = "";
-            res.on("data", (c) => { body += c; });
-            res.on("end", () => {
-              if (!resolved) {
-                resolved = true;
-                resolve({ status: res.statusCode, body });
-              }
+            stopPushing = true;
+            sawStatus = res.statusCode || 0;
+            res.on("data", (c) => { sawBody += c; });
+            res.on("end", () => finish(null, { status: sawStatus, body: sawBody }));
+            res.on("close", () => finish(null, { status: sawStatus, body: sawBody }));
+            res.on("error", () => {
+              if (sawStatus) finish(null, { status: sawStatus, body: sawBody });
             });
           }
         );
-        req.on("error", () => {});
+        req.on("error", (err) => {
+          stopPushing = true;
+          if (sawStatus) {
+            finish(null, { status: sawStatus, body: sawBody });
+          } else if (err && err.code !== "EPIPE" && err.code !== "ECONNRESET") {
+            finish(err);
+          }
+        });
         const oneMb = Buffer.alloc(1024 * 1024, 0x61);
         let sent = 0;
         function pushNext() {
-          while (!resolved && sent < 47) {
+          if (settled || stopPushing) return;
+          while (!settled && !stopPushing && sent < 47) {
             sent++;
-            const ok = req.write(oneMb);
+            let ok = false;
+            try {
+              ok = req.write(oneMb);
+            } catch {
+              stopPushing = true;
+              return;
+            }
             if (!ok) {
               req.once("drain", pushNext);
               return;
             }
           }
-          if (!resolved) req.end();
+          if (!settled && !stopPushing) {
+            try { req.end(); } catch {}
+          }
         }
         pushNext();
       });
@@ -1116,5 +1155,680 @@ console.log(JSON.stringify({ ok: true }));
     } finally {
       await daemon.stop();
     }
+  });
+
+  await t.test("bindRepository & bindRepositoryAsync input validation, ~/ expansion, trailing slash, rule-file cap, and missing-dir PR sync skip", async () => {
+    const wsBind = env.makeWorkspace("bind-validation-ws");
+    db.createProject({ name: "Bind Validation Proj", workspacePath: wsBind });
+
+    const assertBad400 = (fn, pattern, label) => {
+      assert.throws(
+        fn,
+        (err) => {
+          assert.equal(err instanceof Error, true, `${label}: expected Error`);
+          assert.equal(err instanceof TypeError, false, `${label}: must not throw raw TypeError`);
+          assert.equal(err.statusCode, 400, `${label}: expected statusCode 400, got ${err.statusCode}`);
+          assert.match(err.message, pattern, `${label}: unexpected message "${err.message}"`);
+          return true;
+        },
+        label
+      );
+    };
+
+    const assertAsyncBad400 = async (fn, pattern, label) => {
+      await assert.rejects(
+        fn,
+        (err) => {
+          assert.equal(err instanceof Error, true, `${label}: expected Error`);
+          assert.equal(err instanceof TypeError, false, `${label}: must not throw raw TypeError`);
+          assert.equal(err.statusCode, 400, `${label}: expected statusCode 400, got ${err.statusCode}`);
+          assert.match(err.message, pattern, `${label}: unexpected message "${err.message}"`);
+          return true;
+        },
+        label
+      );
+    };
+
+    // 1. Empty string / whitespace / missing localPath
+    assertBad400(() => db.bindRepository(wsBind, { localPath: "" }), /localPath is required/i, "sync empty string");
+    assertBad400(() => db.bindRepository(wsBind, { localPath: "   " }), /localPath is required/i, "sync whitespace");
+    assertBad400(() => db.bindRepository(wsBind, {}), /localPath is required/i, "sync missing localPath");
+    assertBad400(() => db.bindRepository(wsBind), /localPath is required/i, "sync undefined payload");
+    await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, { localPath: "" }), /localPath is required/i, "async empty string");
+    await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, {}), /localPath is required/i, "async missing localPath");
+
+    // 2. Remote Git URLs (HTTPS, SSH SCP-style, ssh://, git://)
+    for (const remoteUrl of [
+      "https://github.com/org/repo.git",
+      "http://github.com/org/repo",
+      "git@github.com:org/repo.git",
+      "ssh://git@github.com/org/repo.git",
+      "git://github.com/org/repo.git"
+    ]) {
+      assertBad400(() => db.bindRepository(wsBind, { localPath: remoteUrl }), /local Git repository.*not a remote URL/i, `sync URL ${remoteUrl}`);
+      await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, { localPath: remoteUrl }), /local Git repository.*not a remote URL/i, `async URL ${remoteUrl}`);
+    }
+
+    // 3. Relative paths (must reject with 400 instead of resolving against process.cwd())
+    for (const relPath of ["./my-repo", "relative/repo", "repo"]) {
+      assertBad400(() => db.bindRepository(wsBind, { localPath: relPath }), /absolute local path/i, `sync relative ${relPath}`);
+      await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, { localPath: relPath }), /absolute local path/i, `async relative ${relPath}`);
+    }
+
+    // 4. Regular file (not a directory) and nonexistent path
+    const regularFile = path.join(wsBind, "not-a-dir.txt");
+    fs.writeFileSync(regularFile, "hello\n", "utf8");
+    assertBad400(() => db.bindRepository(wsBind, { localPath: regularFile }), /must be a directory/i, "sync regular file");
+    await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, { localPath: regularFile }), /must be a directory/i, "async regular file");
+    assertBad400(() => db.bindRepository(wsBind, { localPath: path.join(wsBind, "does-not-exist") }), /not found/i, "sync nonexistent");
+
+    // 5. Non-git directory -> 400; rev-parse timeout -> 504; git ENOENT -> 500
+    const plainDir = env.makeWorkspace("plain-non-git-dir");
+    assertBad400(() => db.bindRepository(wsBind, { localPath: plainDir }), /Not a Git repository/i, "sync non-git dir");
+    await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, { localPath: plainDir }), /Not a Git repository/i, "async non-git dir");
+    await assert.rejects(
+      () =>
+        db.bindRepositoryAsync(
+          wsBind,
+          { localPath: plainDir },
+          {
+            gitRunner: async () => {
+              const err = new Error("rev-parse timed out");
+              err.killed = true;
+              err.code = "ETIMEDOUT";
+              throw err;
+            }
+          }
+        ),
+      (err) => err.statusCode === 504 && /Timed out inspecting Git repository/i.test(err.message)
+    );
+    await assert.rejects(
+      () =>
+        db.bindRepositoryAsync(
+          wsBind,
+          { localPath: plainDir },
+          {
+            gitRunner: async () => {
+              const err = new Error("spawn git ENOENT");
+              err.code = "ENOENT";
+              throw err;
+            }
+          }
+        ),
+      (err) => err.statusCode === 500 && /git executable not found/i.test(err.message)
+    );
+
+    // 6. Trailing slash + large rule file (> 256 KB) capped cleanly + canonical realpath + nested subdir + symlink
+    const validRepo = env.makeGitRepo("trailing-slash-repo");
+    const realValidRepo = fs.realpathSync(validRepo);
+    execFileSync("git", ["-C", validRepo, "remote", "add", "origin", "git@github.com:org/trailing-slash-repo.git"]);
+    execFileSync("git", ["-C", validRepo, "checkout", "-q", "-b", "release"]);
+    fs.writeFileSync(path.join(validRepo, "CLAUDE.md"), "A".repeat(300 * 1024), "utf8");
+    const boundTrailing = await db.bindRepositoryAsync(wsBind, { localPath: `${validRepo}${path.sep}` });
+    assert.equal(boundTrailing.local_path, realValidRepo);
+    assert.equal(boundTrailing.name, "trailing-slash-repo");
+    assert.equal(boundTrailing.remote_url, "git@github.com:org/trailing-slash-repo.git");
+    assert.equal(boundTrailing.default_branch, "release");
+    assert.ok(boundTrailing.claude_md_etag && boundTrailing.claude_md_etag.length === 16);
+    assert.deepEqual(boundTrailing.detectedRuleFiles, ["CLAUDE.md"]);
+
+    // Nested subdir and symlink resolve to exact same canonical toplevel repo_id and root CLAUDE.md
+    const nestedDir = path.join(validRepo, "packages", "subapp");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    const boundNested = await db.bindRepositoryAsync(wsBind, { localPath: nestedDir });
+    assert.equal(boundNested.repo_id, boundTrailing.repo_id);
+    assert.equal(boundNested.local_path, realValidRepo);
+    assert.deepEqual(boundNested.detectedRuleFiles, ["CLAUDE.md"]);
+
+    const symlinkPath = path.join(env.tmpRoot, "repo-symlink");
+    fs.symlinkSync(validRepo, symlinkPath);
+    const boundSymlink = db.bindRepository(wsBind, { localPath: symlinkPath });
+    assert.equal(boundSymlink.repo_id, boundTrailing.repo_id);
+    assert.equal(boundSymlink.local_path, realValidRepo);
+
+    // Verify etag only hashes up to 256 KB cap (mutating byte past 256 KB keeps etag identical)
+    fs.writeFileSync(path.join(validRepo, "CLAUDE.md"), "A".repeat(260 * 1024) + "ZZZZ", "utf8");
+    const etagAfterTailEdit = db.computeRepoRulesEtag(validRepo);
+    assert.equal(etagAfterTailEdit, boundTrailing.claude_md_etag, "Bytes beyond 256 KB cap should not alter rules etag");
+
+    // 7. Leading ~/ expansion
+    const tildeRepo = env.makeGitRepo("tilde-home-repo");
+    const relUnderTmp = path.relative(env.tmpRoot, tildeRepo);
+    const prevHome = process.env.HOME;
+    process.env.HOME = env.tmpRoot;
+    try {
+      const boundTilde = await db.bindRepositoryAsync(wsBind, { localPath: `~/${relUnderTmp}` });
+      assert.equal(boundTilde.local_path, fs.realpathSync(tildeRepo));
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+
+    // 8. Re-bind under git timeout preserves existing remote_url & default_branch (unless branch explicitly supplied)
+    let gitCalls = 0;
+    const timeoutRunner = async () => {
+      gitCalls++;
+      const err = new Error("git timed out");
+      err.killed = true;
+      err.code = "ETIMEDOUT";
+      throw err;
+    };
+    const boundTimedOut = await db.bindRepositoryAsync(wsBind, { localPath: validRepo }, { gitRunner: timeoutRunner });
+    assert.equal(gitCalls, 1, "Timeout on remote get-url should skip symbolic-ref call");
+    assert.equal(boundTimedOut.remote_url, "git@github.com:org/trailing-slash-repo.git", "Timeout must not wipe stored remote_url");
+    assert.equal(boundTimedOut.default_branch, "release", "Timeout must not overwrite stored default_branch when omitted");
+
+    const boundTimedOutExplicitBranch = await db.bindRepositoryAsync(
+      wsBind,
+      { localPath: validRepo, defaultBranch: "hotfix" },
+      { gitRunner: timeoutRunner }
+    );
+    assert.equal(boundTimedOutExplicitBranch.remote_url, "git@github.com:org/trailing-slash-repo.git");
+    assert.equal(boundTimedOutExplicitBranch.default_branch, "hotfix", "Explicit defaultBranch should still update on timeout");
+
+    // 9. syncPullRequestsAsync skips ghRunner when repo.local_path no longer exists
+    const tempRepo = env.makeGitRepo("ephemeral-pr-repo");
+    const boundTemp = db.bindRepository(wsBind, { localPath: tempRepo, name: "ephemeral-pr-repo" });
+    fs.rmSync(tempRepo, { recursive: true, force: true });
+    let ghInvoked = 0;
+    await db.syncPullRequestsAsync(wsBind, {
+      repoId: boundTemp.repo_id,
+      ghRunner: async () => {
+        ghInvoked++;
+        return "[]";
+      }
+    });
+    assert.equal(ghInvoked, 0, "syncPullRequestsAsync must skip gh when repo.local_path does not exist");
+  });
+
+  await t.test("P0-1: getSharedDataDir NODE_TEST_CONTEXT guard and helpers.cleanup() __disposed__ pin", async () => {
+    const prevDataDir = process.env.AGY_PROJECTS_DATA_DIR;
+    const prevAppDir = process.env.ANTIGRAVITY_APP_DATA_DIR;
+    try {
+      process.env.AGY_PROJECTS_DATA_DIR = "";
+      assert.throws(() => db.getSharedDataDir(), /NODE_TEST_CONTEXT/i);
+
+      delete process.env.AGY_PROJECTS_DATA_DIR;
+      delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+      const subEnv = createTestEnv("agy-disposed-check-");
+      subEnv.applyProcessEnv();
+      assert.equal(process.env.AGY_PROJECTS_DATA_DIR, subEnv.sharedData);
+      await subEnv.cleanup();
+      assert.equal(process.env.AGY_PROJECTS_DATA_DIR, path.join(subEnv.tmpRoot, "__disposed__"));
+      assert.equal(process.env.ANTIGRAVITY_APP_DATA_DIR, path.join(subEnv.tmpRoot, "__disposed__"));
+    } finally {
+      process.env.AGY_PROJECTS_DATA_DIR = prevDataDir;
+      process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppDir;
+    }
+  });
+
+  await t.test("P0-1: listProjects workspaceExists, unregisterProject, MCP unregister_project, and POST /api/projects/unregister", async () => {
+    const wsAlive = env.makeWorkspace("unreg-alive-ws");
+    const wsGone = env.makeWorkspace("unreg-gone-ws");
+    const wsMcp = env.makeWorkspace("unreg-mcp-ws");
+
+    const projAlive = db.createProject({ name: "Alive Proj", workspacePath: wsAlive });
+    const projGone = db.createProject({ name: "Gone Proj", workspacePath: wsGone, coordinatorConversationId: "coord-gone-1" });
+    const projMcp = db.createProject({ name: "MCP Unreg Proj", workspacePath: wsMcp });
+    const projAliveId = projAlive.config.projectId;
+    const projGoneId = projGone.config.projectId;
+    const projMcpId = projMcp.config.projectId;
+
+    db.registerThread(wsGone, {
+      role: "implementer",
+      title: "Bound Worker",
+      conversationId: "worker-gone-1"
+    });
+    db.selectProject({ projectId: projGoneId });
+
+    // Remove wsGone directory on disk to simulate missing workspace
+    fs.rmSync(wsGone, { recursive: true, force: true });
+
+    const listedBefore = db.listProjects({ includeArchived: true });
+    const aliveEntry = listedBefore.projects.find((p) => p.projectId === projAliveId);
+    const goneEntry = listedBefore.projects.find((p) => p.projectId === projGoneId);
+    assert.equal(aliveEntry?.workspaceExists, true);
+    assert.equal(goneEntry?.workspaceExists, false);
+    assert.equal(listedBefore.activeProjectId, projGoneId);
+
+    const daemon = await env.startDaemon();
+    try {
+      const unauth = await daemon.request("POST", "/api/projects/unregister", {}, { projectId: projGoneId });
+      assert.equal(unauth.status, 401);
+
+      const badReq = await daemon.request("POST", "/api/projects/unregister", { "X-Sidecar-Token": daemon.token }, {});
+      assert.equal(badReq.status, 400);
+
+      const unregRes = await daemon.request(
+        "POST",
+        "/api/projects/unregister",
+        { "X-Sidecar-Token": daemon.token },
+        { projectId: projGoneId }
+      );
+      assert.equal(unregRes.status, 200);
+      assert.equal(unregRes.json.ok, true);
+      assert.equal(unregRes.json.clearedActiveProjectId, true);
+      assert.ok(unregRes.json.prunedBindings >= 1);
+      assert.equal(unregRes.json.activeProjectId, null);
+      assert.equal(unregRes.json.projects.some((p) => p.projectId === projGoneId), false);
+      assert.equal(unregRes.json.projects.some((p) => p.projectId === projAliveId), true);
+    } finally {
+      await daemon.stop();
+    }
+
+    const regAfterHttp = db.loadRegistry();
+    assert.equal(regAfterHttp.activeProjectId, null);
+    assert.equal(Object.prototype.hasOwnProperty.call(regAfterHttp.boundConversations, "worker-gone-1"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(regAfterHttp.boundConversations, "coord-gone-1"), false);
+
+    // Unregister via MCP tool and verify disk files are NOT deleted
+    const mcpResponses = env.callMcp([
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "unregister_project",
+          arguments: { projectId: projMcpId }
+        }
+      }
+    ]);
+    assert.equal(mcpResponses.length, 1);
+    const toolPayload = JSON.parse(mcpResponses[0].result.content[0].text);
+    assert.equal(toolPayload.ok, true);
+    assert.equal(toolPayload.unregistered.projectId, projMcpId);
+    assert.equal(fs.existsSync(path.join(wsMcp, ".agy-project", "config.json")), true, "unregister must not delete files on disk");
+    assert.equal(
+      db.listProjects({ includeArchived: true }).projects.some((p) => p.projectId === projMcpId),
+      false
+    );
+  });
+
+  await t.test("P1-3: library_items origin_source_path migration, update-in-place re-ingestion with stale FTS5/chunk purge, and distinct external basename disambiguation", () => {
+    const wsP13 = env.makeWorkspace("ws-p13-library");
+    db.createProject({ name: "P1-3 Library Update", workspacePath: wsP13 });
+    // Force Contextual RAG chunking + FTS5 indexing even for small files by lowering autoPinLibraryTokenThreshold to 500 floor
+    db.updateProjectSettings(wsP13, { memory: { autoPinLibraryTokenThreshold: 500 } });
+
+    const sql = db.openProjectDb(wsP13);
+    const cols = sql.prepare("PRAGMA table_info(library_items)").all().map((c) => c.name);
+    assert.ok(cols.includes("origin_source_path"), "library_items must include migrated origin_source_path column");
+
+    // 1. Workspace file ingested and then modified & re-ingested -> updates in place and purges old FTS5/chunks
+    const dataDir = path.join(wsP13, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    const schoolsFile = path.join(dataDir, "schools-data.json");
+    const pad = " Detailed elementary school performance profile and parent survey metrics.".repeat(45);
+    fs.writeFileSync(
+      schoolsFile,
+      JSON.stringify({ school: "Cumberland", uniqueMarker: "zephyrOldMetricAlpha", notes: pad }, null, 2),
+      "utf8"
+    );
+
+    const firstIngest = db.ingestLibraryItem(wsP13, {
+      category: "input",
+      sourceType: "local_file",
+      sourcePath: schoolsFile,
+      syncEmbeddings: false
+    });
+    assert.equal(firstIngest.item.rel_path, "library/inputs/data/schools-data.json");
+    assert.equal(firstIngest.item.origin_source_path, db.resolveRealPathWithAncestor(schoolsFile));
+    assert.equal(firstIngest.libraryState.mode, "rag");
+    assert.ok(
+      db.searchProjectLibrary(wsP13, { query: "zephyrOldMetricAlpha" }).results.length >= 1,
+      "Initial FTS5 search should match zephyrOldMetricAlpha"
+    );
+
+    // Modify file on disk and re-ingest WITHOUT passing overwriteExisting
+    fs.writeFileSync(
+      schoolsFile,
+      JSON.stringify({ school: "Cumberland", uniqueMarker: "quasarNewMetricBeta", notes: pad }, null, 2),
+      "utf8"
+    );
+    const secondIngest = db.ingestLibraryItem(wsP13, {
+      category: "input",
+      sourceType: "local_file",
+      sourcePath: schoolsFile,
+      syncEmbeddings: false
+    });
+    assert.equal(secondIngest.item.item_id, firstIngest.item.item_id, "item_id must be preserved on update-in-place");
+    assert.equal(secondIngest.item.rel_path, "library/inputs/data/schools-data.json", "rel_path must not gain hash suffix");
+    assert.notEqual(secondIngest.item.sha256, firstIngest.item.sha256);
+
+    const allWsItems = sql.prepare("SELECT * FROM library_items WHERE category = 'input'").all();
+    assert.equal(allWsItems.length, 1, "Must not leave duplicate hash-suffixed library_items");
+    assert.equal(
+      db.searchProjectLibrary(wsP13, { query: "zephyrOldMetricAlpha" }).results.length,
+      0,
+      "Stale FTS5 chunks from old version must be purged"
+    );
+    assert.ok(
+      db.searchProjectLibrary(wsP13, { query: "quasarNewMetricBeta" }).results.length >= 1,
+      "Updated FTS5 chunks must be indexed immediately"
+    );
+
+    // 2. Genuinely distinct external paths sharing a basename MUST still disambiguate, while re-importing either updates its own row!
+    const extDirA = path.join(env.tmpRoot, "external-dir-a");
+    const extDirB = path.join(env.tmpRoot, "external-dir-b");
+    fs.mkdirSync(extDirA, { recursive: true });
+    fs.mkdirSync(extDirB, { recursive: true });
+    const extFileA = path.join(extDirA, "shared-spec.md");
+    const extFileB = path.join(extDirB, "shared-spec.md");
+    fs.writeFileSync(extFileA, "# External A\nSpec from vendor A." + pad, "utf8");
+    fs.writeFileSync(extFileB, "# External B\nSpec from vendor B." + pad, "utf8");
+
+    const extIngestA = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: extFileA, syncEmbeddings: false });
+    const extIngestB1 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: extFileB, syncEmbeddings: false });
+    assert.equal(extIngestA.item.rel_path, "library/inputs/shared-spec.md");
+    assert.notEqual(extIngestB1.item.rel_path, extIngestA.item.rel_path, "Distinct external paths sharing basename must disambiguate");
+    assert.match(extIngestB1.item.rel_path, /^library\/inputs\/shared-spec-[0-9a-f]{8}\.md$/);
+
+    // Modify extFileB and re-import -> updates extIngestB1 in place (does NOT create a 3rd shared-spec-* copy!)
+    fs.writeFileSync(extFileB, "# External B v2\nUpdated spec from vendor B." + pad, "utf8");
+    const extIngestB2 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: extFileB, syncEmbeddings: false });
+    assert.equal(extIngestB2.item.item_id, extIngestB1.item.item_id);
+    assert.equal(extIngestB2.item.rel_path, extIngestB1.item.rel_path);
+
+    // 3. Brain artifacts sharing filename update in place across revisions / conversations
+    const brainA = path.join(env.appData, "brain", "conv-art-1", "walkthrough.md");
+    const brainB = path.join(env.appData, "brain", "conv-art-2", "walkthrough.md");
+    fs.mkdirSync(path.dirname(brainA), { recursive: true });
+    fs.mkdirSync(path.dirname(brainB), { recursive: true });
+    fs.writeFileSync(brainA, "# Walkthrough\nDraft 1" + pad, "utf8");
+    fs.writeFileSync(brainB, "# Walkthrough\nDraft 2" + pad, "utf8");
+
+    const bOut1 = db.ingestLibraryItem(wsP13, {
+      category: "output",
+      sourceType: "thread_artifact",
+      sourcePath: brainA,
+      syncEmbeddings: false
+    });
+    const bOut2 = db.ingestLibraryItem(wsP13, {
+      category: "output",
+      sourceType: "coordinator_artifact",
+      sourcePath: brainB,
+      syncEmbeddings: false
+    });
+    assert.equal(bOut1.item.rel_path, "library/outputs/walkthrough.md");
+    assert.equal(bOut2.item.item_id, bOut1.item.item_id);
+    assert.equal(bOut2.item.rel_path, "library/outputs/walkthrough.md");
+
+    // 4. Distinct external files with identical content: dedup preserves original origin_source_path so later edits to file A still update in place
+    const identDirA = path.join(env.tmpRoot, "ident-ext-a");
+    const identDirB = path.join(env.tmpRoot, "ident-ext-b");
+    fs.mkdirSync(identDirA, { recursive: true });
+    fs.mkdirSync(identDirB, { recursive: true });
+    const identFileA = path.join(identDirA, "notes.md");
+    const identFileB = path.join(identDirB, "notes.md");
+    fs.writeFileSync(identFileA, "# Identical Notes\nShared v1 text." + pad, "utf8");
+    fs.writeFileSync(identFileB, "# Identical Notes\nShared v1 text." + pad, "utf8");
+
+    const idA1 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: identFileA, syncEmbeddings: false });
+    const idB1 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: identFileB, syncEmbeddings: false });
+    assert.equal(idA1.item.rel_path, "library/inputs/notes.md");
+    assert.equal(idB1.item.item_id, idA1.item.item_id, "Identical bytes deduplicate to existing row");
+    assert.equal(
+      idB1.item.origin_source_path,
+      db.resolveRealPathWithAncestor(identFileA),
+      "Dedup of distinct external file must preserve first file's origin_source_path"
+    );
+
+    fs.writeFileSync(identFileA, "# Identical Notes\nUpdated v2 text from A." + pad, "utf8");
+    const idA2 = db.ingestLibraryItem(wsP13, { category: "input", sourcePath: identFileA, syncEmbeddings: false });
+    assert.equal(idA2.item.item_id, idA1.item.item_id, "Editing original external file A still updates library/inputs/notes.md in place");
+    assert.equal(idA2.item.rel_path, "library/inputs/notes.md");
+  });
+
+  await t.test("P2-3 & P3-1: non-destructive stale idle sweep (preserves last_summary & skips unhandled Swarm activity) and housekeeping (WAL checkpoint, boundConversations pruning, events rotation, closeAllDbs)", () => {
+    // 1. Coordinator SKILL.md hygiene check for killing finished waiting Swarm workers
+    const coordSkill = fs.readFileSync(
+      path.join(env.REPO_ROOT, "skills", "project-coordinator", "SKILL.md"),
+      "utf8"
+    );
+    assert.match(coordSkill, /swarm\{action:"kill",\s*name\}/);
+    assert.match(coordSkill, /zombie/i);
+
+    const wsHk = env.makeWorkspace("ws-p23-p31-hk");
+    const coordHk = "99999999-1111-4111-8111-999999999999";
+    db.createProject({
+      name: "Housekeeping Proj",
+      workspacePath: wsHk,
+      coordinatorConversationId: coordHk
+    });
+    const sql = db.openProjectDb(wsHk);
+    const oldTenDaysIso = new Date(Date.now() - 10 * 86400 * 1000).toISOString();
+    const recentTwoDaysIso = new Date(Date.now() - 2 * 86400 * 1000).toISOString();
+
+    // 2. P2-3: Stale idle threads (preserve last_summary, fallback when empty, skip unhandled Swarm posts)
+    db.registerThread(wsHk, {
+      threadId: "t-idle-with-summary",
+      title: "Repo bind hardening",
+      role: "implementer",
+      conversationId: "conv-idle-summary"
+    });
+    db.updateThreadState(wsHk, {
+      threadId: "t-idle-with-summary",
+      uiBucket: "idle",
+      summary: "Implemented 976-line repo-bind & SSE eviction fix"
+    });
+    sql.prepare("UPDATE threads SET updated_at = ? WHERE thread_id = 't-idle-with-summary'").run(oldTenDaysIso);
+
+    db.registerThread(wsHk, {
+      threadId: "t-idle-no-summary",
+      title: "Empty summary worker",
+      role: "explorer",
+      conversationId: "conv-idle-empty"
+    });
+    db.updateThreadState(wsHk, { threadId: "t-idle-no-summary", uiBucket: "idle" });
+    sql.prepare("UPDATE threads SET last_summary = NULL, updated_at = ? WHERE thread_id = 't-idle-no-summary'").run(oldTenDaysIso);
+
+    db.registerThread(wsHk, {
+      threadId: "t-idle-unhandled-swarm",
+      title: "Unhandled Swarm board post",
+      role: "implementer",
+      conversationId: "conv-idle-unhandled",
+      executionBackend: "swarm",
+      swarmMemberName: "unhandled-worker",
+      swarmState: "waiting",
+      swarmOriginCoordinatorId: coordHk
+    });
+    sql
+      .prepare(
+        "UPDATE threads SET ui_bucket = 'idle', server_status = 'idle', swarm_last_seq = 15, swarm_handled_seq = 12, last_summary = 'Pending review', updated_at = ? WHERE thread_id = 't-idle-unhandled-swarm'"
+      )
+      .run(oldTenDaysIso);
+
+    const sweepOut = db.sweepStaleIdleThreads(wsHk);
+    assert.equal(sweepOut.resolvedCount, 2);
+    assert.equal(sweepOut.skippedUnhandledCount, 1);
+
+    const rWithSum = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-idle-with-summary'").get();
+    assert.equal(rWithSum.ui_bucket, "resolved");
+    assert.equal(
+      rWithSum.last_summary,
+      "Implemented 976-line repo-bind & SSE eviction fix (Auto-resolved after 7d idle)"
+    );
+
+    const rNoSum = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-idle-no-summary'").get();
+    assert.equal(rNoSum.ui_bucket, "resolved");
+    assert.equal(rNoSum.last_summary, "Auto-resolved after 7 days idle.");
+
+    const rUnhandled = sql.prepare("SELECT * FROM threads WHERE thread_id = 't-idle-unhandled-swarm'").get();
+    assert.equal(rUnhandled.ui_bucket, "idle", "Swarm worker with swarm_last_seq > swarm_handled_seq must NOT be auto-resolved");
+    assert.equal(rUnhandled.last_summary, "Pending review");
+
+    // 2b. Re-idling previously auto-resolved threads (both summary forms) and re-sweeping must NOT append duplicate suffixes
+    sql.prepare("UPDATE threads SET ui_bucket = 'idle', server_status = 'idle', updated_at = ? WHERE thread_id IN ('t-idle-with-summary', 't-idle-no-summary')").run(oldTenDaysIso);
+    db.sweepStaleIdleThreads(wsHk);
+    assert.equal(
+      sql.prepare("SELECT last_summary FROM threads WHERE thread_id = 't-idle-with-summary'").get().last_summary,
+      "Implemented 976-line repo-bind & SSE eviction fix (Auto-resolved after 7d idle)",
+      "Re-sweeping suffixed summary must not append duplicate suffix"
+    );
+    assert.equal(
+      sql.prepare("SELECT last_summary FROM threads WHERE thread_id = 't-idle-no-summary'").get().last_summary,
+      "Auto-resolved after 7 days idle.",
+      "Re-sweeping default 'Auto-resolved after N days idle.' summary must not append duplicate suffix"
+    );
+
+    // 2c. Waiting Swarm worker with a provisioned git worktree keeps its worktree intact when swept
+    const wsHkGit = env.makeGitRepo("ws-p23-wt-shield");
+    db.createProject({ name: "Sweep WT Shield", workspacePath: wsHkGit, coordinatorConversationId: "coord-wt-shield" });
+    db.registerThread(wsHkGit, {
+      threadId: "t-swarm-wt-waiting",
+      title: "Waiting Swarm WT",
+      role: "implementer",
+      conversationId: "conv-swarm-wt-wait",
+      workspaceMode: "worktree",
+      executionBackend: "swarm",
+      swarmMemberName: "wt-waiter",
+      swarmState: "waiting",
+      swarmOriginCoordinatorId: "coord-wt-shield"
+    });
+    const wtCreated = db.manageWorktree(wsHkGit, { action: "create", threadId: "t-swarm-wt-waiting" });
+    assert.equal(fs.existsSync(wtCreated.worktreePath), true);
+    db.openProjectDb(wsHkGit)
+      .prepare("UPDATE threads SET ui_bucket = 'idle', server_status = 'idle', updated_at = ? WHERE thread_id = 't-swarm-wt-waiting'")
+      .run(oldTenDaysIso);
+    const wtSweep = db.sweepStaleIdleThreads(wsHkGit);
+    assert.equal(wtSweep.resolvedCount, 1);
+    assert.equal(wtSweep.cleanedWorktreeCount, 0);
+    assert.equal(fs.existsSync(wtCreated.worktreePath), true, "Waiting Swarm worker's worktree must NOT be deleted on idle sweep");
+    db.manageWorktree(wsHkGit, { action: "cleanup", threadId: "t-swarm-wt-waiting" });
+
+    // 3. P3-1: pruneStaleBoundConversations (prune >7d resolved killed/absent workers; preserve Coordinator, live/working, recent resolved, & un-killed waiting Swarm workers)
+    const swarmDir = path.join(env.appData, "brain", coordHk, ".system_generated", "swarm");
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          "killed-old-worker": { role: "worker", conversation_id: "conv-old-killed", killed: true, phase: "KILLED" },
+          "zombie-waiting-worker": { role: "worker", conversation_id: "conv-old-zombie-waiting", killed: false, desired_state: "RUNNING", phase: "WAITING" }
+        }
+      }),
+      "utf8"
+    );
+
+    // Working worker -> KEEP
+    db.registerThread(wsHk, {
+      threadId: "t-hk-working",
+      title: "Active working",
+      role: "implementer",
+      conversationId: "conv-hk-working"
+    });
+    // Recent resolved (<7d) -> KEEP
+    db.registerThread(wsHk, {
+      threadId: "t-hk-recent",
+      title: "Recent resolved",
+      role: "implementer",
+      conversationId: "conv-hk-recent"
+    });
+    db.updateThreadState(wsHk, { threadId: "t-hk-recent", uiBucket: "resolved" });
+    sql.prepare("UPDATE threads SET resolved_at = ?, updated_at = ? WHERE thread_id = 't-hk-recent'").run(recentTwoDaysIso, recentTwoDaysIso);
+
+    // Old resolved (>7d) + live waiting in members.json -> KEEP
+    db.registerThread(wsHk, {
+      threadId: "t-hk-zombie",
+      title: "Zombie waiting",
+      role: "implementer",
+      conversationId: "conv-old-zombie-waiting",
+      executionBackend: "swarm",
+      swarmMemberName: "zombie-waiting-worker",
+      swarmState: "waiting",
+      swarmOriginCoordinatorId: coordHk
+    });
+    db.updateThreadState(wsHk, { threadId: "t-hk-zombie", uiBucket: "resolved" });
+    sql.prepare("UPDATE threads SET resolved_at = ?, updated_at = ? WHERE thread_id = 't-hk-zombie'").run(oldTenDaysIso, oldTenDaysIso);
+
+    // Old resolved (>7d) + killed in members.json -> PRUNE
+    db.registerThread(wsHk, {
+      threadId: "t-hk-killed",
+      title: "Old killed swarm",
+      role: "implementer",
+      conversationId: "conv-old-killed",
+      executionBackend: "swarm",
+      swarmMemberName: "killed-old-worker",
+      swarmState: "killed",
+      swarmOriginCoordinatorId: coordHk
+    });
+    db.updateThreadState(wsHk, { threadId: "t-hk-killed", uiBucket: "resolved" });
+    sql.prepare("UPDATE threads SET resolved_at = ?, updated_at = ? WHERE thread_id = 't-hk-killed'").run(oldTenDaysIso, oldTenDaysIso);
+
+    // Old resolved (>7d) subagent / absent from members.json -> PRUNE
+    sql.prepare("UPDATE threads SET resolved_at = ?, updated_at = ? WHERE thread_id = 't-idle-with-summary'").run(oldTenDaysIso, oldTenDaysIso);
+
+    const pruneRes = db.pruneStaleBoundConversations(wsHk, 7);
+    assert.ok(pruneRes.prunedConversationIds.includes("conv-old-killed"));
+    assert.ok(pruneRes.prunedConversationIds.includes("conv-idle-summary"));
+    const boundAfter = db.loadRegistry().boundConversations;
+    assert.equal(Boolean(boundAfter[coordHk]), true, "Active Coordinator must NEVER be pruned");
+    assert.equal(Boolean(boundAfter["conv-hk-working"]), true, "Active working worker must NEVER be pruned");
+    assert.equal(Boolean(boundAfter["conv-hk-recent"]), true, "Recent (<7d) resolved worker must NOT be pruned");
+    assert.equal(Boolean(boundAfter["conv-old-zombie-waiting"]), true, "Un-killed waiting Swarm worker must NOT be pruned");
+    assert.equal(Boolean(boundAfter["conv-old-killed"]), false, "Old killed Swarm worker must be pruned");
+    assert.equal(Boolean(boundAfter["conv-idle-summary"]), false, "Old absent-member resolved worker must be pruned");
+
+    // 4. P3-1: events/*.json rotation (>7 days deleted; fresh .json & non-.json preserved)
+    const eventsDir = path.join(env.appData, "sidecar_data", "agy-projects", "project_hub", "events");
+    fs.mkdirSync(eventsDir, { recursive: true });
+    const oldEventPath = path.join(eventsDir, "20261114_old.json");
+    const freshEventPath = path.join(eventsDir, "20261214_fresh.json");
+    const nonJsonPath = path.join(eventsDir, "keep.txt");
+    fs.writeFileSync(oldEventPath, '{"ev":1}', "utf8");
+    fs.writeFileSync(freshEventPath, '{"ev":2}', "utf8");
+    fs.writeFileSync(nonJsonPath, "keep", "utf8");
+    const tenDaysAgoDate = new Date(Date.now() - 10 * 86400 * 1000);
+    fs.utimesSync(oldEventPath, tenDaysAgoDate, tenDaysAgoDate);
+    fs.utimesSync(nonJsonPath, tenDaysAgoDate, tenDaysAgoDate);
+
+    const evRot = db.pruneStaleSidecarEvents(7);
+    assert.equal(evRot.deletedCount, 1);
+    assert.equal(fs.existsSync(oldEventPath), false);
+    assert.equal(fs.existsSync(freshEventPath), true);
+    assert.equal(fs.existsSync(nonJsonPath), true);
+
+    // 4b. Negative tests: symlinked .json file inside events/ and symlinked events/ directory itself are NEVER traversed/deleted
+    const outsideEventsDir = path.join(env.tmpRoot, "outside-events-protected");
+    fs.mkdirSync(outsideEventsDir, { recursive: true });
+    const protectedJson = path.join(outsideEventsDir, "protected_old.json");
+    fs.writeFileSync(protectedJson, '{"secret":true}', "utf8");
+    fs.utimesSync(protectedJson, tenDaysAgoDate, tenDaysAgoDate);
+    const symFileInEvents = path.join(eventsDir, "sym_old.json");
+    fs.symlinkSync(protectedJson, symFileInEvents);
+    assert.equal(db.pruneStaleSidecarEvents(7, { eventsDir }).deletedCount, 0);
+    assert.equal(fs.existsSync(protectedJson), true, "Target of symlinked .json inside events/ must not be deleted");
+    assert.equal(fs.lstatSync(symFileInEvents).isSymbolicLink(), true, "Symlink inside events/ must not be unlinked");
+
+    const symEventsDir = path.join(env.tmpRoot, "symlinked-events-dir");
+    fs.symlinkSync(outsideEventsDir, symEventsDir);
+    assert.equal(db.pruneStaleSidecarEvents(7, { eventsDir: symEventsDir }).deletedCount, 0);
+    assert.equal(fs.existsSync(protectedJson), true, "Symlinked events/ directory must never be traversed");
+
+    // 5. P3-1: Canonical dbCache key across symlink/case variants + SQLite WAL TRUNCATE checkpointing & closeAllDbs()
+    const symWsAlias = path.join(env.tmpRoot, "sym-hk-alias");
+    fs.symlinkSync(db.resolveRealPathWithAncestor(wsHk), symWsAlias);
+    assert.equal(db.openProjectDb(symWsAlias), db.openProjectDb(wsHk), "openProjectDb must share canonical cached handle");
+    const dbFilePath = path.join(db.getProjectDir(wsHk), "state", "project_index.db");
+    const walFilePath = `${dbFilePath}-wal`;
+    // Write payload into SQLite so WAL accumulates pages
+    db.ingestLibraryItem(wsHk, {
+      category: "input",
+      filename: "wal-bulk.md",
+      content: `# WAL Payload\n${"Line of text to grow WAL pages.\n".repeat(400)}`,
+      syncEmbeddings: false
+    });
+    const chk = db.checkpointAllDbs();
+    assert.ok(chk.checkpointedCount >= 1);
+    if (fs.existsSync(walFilePath)) {
+      assert.equal(fs.statSync(walFilePath).size, 0, "PRAGMA wal_checkpoint(TRUNCATE) must truncate .db-wal to 0 bytes");
+    }
+    assert.ok(fs.statSync(dbFilePath).size > 4096, "Main .db file must receive checkpointed WAL pages");
+
+    const closed = db.closeAllDbs();
+    assert.ok(closed.closedCount >= 1);
+    // Subsequent openProjectDb transparently re-opens cleanly
+    const reopened = db.openProjectDb(wsHk);
+    assert.equal(Number(reopened.prepare("SELECT 1 AS ok").get().ok), 1);
   });
 });

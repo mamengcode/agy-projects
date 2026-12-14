@@ -227,6 +227,17 @@ const TOOLS = [
     }
   },
   {
+    name: "unregister_project",
+    description: "Remove a registered AGY Project from projects_registry.json and prune its boundConversations without deleting any files on disk.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string" },
+        workspacePath: { type: "string" }
+      }
+    }
+  },
+  {
     name: "update_project_lifecycle",
     description: "Transition project status ('active', 'paused', 'archived'), toggle starred pin, or update goal/instructions/modelOverrides.",
     inputSchema: {
@@ -447,6 +458,10 @@ const TOOLS = [
         syncEmbeddings: {
           type: "boolean",
           description: "Wait synchronously for embedding generation after ingestion (default false)."
+        },
+        overwriteExisting: {
+          type: "boolean",
+          description: "Update an existing library item at the target relative path in place instead of creating a hash-suffixed copy (defaults to true when re-importing the same sourcePath / workspace-relative path / brain artifact)."
         }
       },
       required: ["category"]
@@ -764,6 +779,15 @@ async function executeTool(name, args = {}) {
       return db.listProjects({ includeArchived: Boolean(args.includeArchived) });
     }
 
+    case "unregister_project": {
+      const out = db.unregisterProject({
+        projectId: args.projectId || null,
+        workspacePath: args.workspacePath || null
+      });
+      notifySidecar(out.unregistered?.workspacePath || undefined, { cancelHeadless: true });
+      return out;
+    }
+
     case "update_project_lifecycle": {
       const ws = requireWorkspace(args);
       if (args.status && !["active", "paused", "archived"].includes(args.status)) {
@@ -911,7 +935,10 @@ async function executeTool(name, args = {}) {
 
     case "ingest_library_item": {
       const ws = requireWorkspace(args);
-      const res = db.ingestLibraryItem(ws, args);
+      const res = db.ingestLibraryItem(ws, {
+        ...args,
+        ...(typeof args.overwriteExisting === "boolean" ? { overwriteExisting: args.overwriteExisting } : {})
+      });
       notifySidecar(ws);
       return res;
     }
@@ -958,7 +985,7 @@ async function executeTool(name, args = {}) {
 
     case "get_project_overview": {
       const ws = db.resolveActiveWorkspace(args.workspacePath, args.projectId);
-      const snap = db.buildFullWorkspaceSnapshot(ws || undefined);
+      const snap = db.buildFullWorkspaceSnapshot(ws || undefined, { compactMcp: true });
       return {
         ...snap,
         swarm: snap.swarm || {
@@ -1121,12 +1148,12 @@ async function handleRpcLine(line) {
         });
       }
       if (uri === "agy-project://active/overview") {
-        const snap = db.buildFullWorkspaceSnapshot(activeWs);
+        const snap = db.buildFullWorkspaceSnapshot(activeWs, { compactMcp: true });
         return sendRpc({
           jsonrpc: "2.0",
           id,
           result: {
-            contents: [{ uri, mimeType: "application/json", text: JSON.stringify(snap, null, 2) }]
+            contents: [{ uri, mimeType: "application/json", text: JSON.stringify(snap) }]
           }
         });
       }
@@ -1146,11 +1173,12 @@ async function handleRpcLine(line) {
       const toolArgs = params?.arguments || {};
       try {
         const out = await executeTool(toolName, toolArgs);
+        const serialized = toolName === "get_project_overview" ? JSON.stringify(out) : JSON.stringify(out, null, 2);
         return sendRpc({
           jsonrpc: "2.0",
           id,
           result: {
-            content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
+            content: [{ type: "text", text: serialized }],
             isError: false
           }
         });

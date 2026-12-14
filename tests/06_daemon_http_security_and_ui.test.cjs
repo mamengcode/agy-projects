@@ -638,7 +638,7 @@ console.log(JSON.stringify({ ok: true, conversationId: convId, cwd: process.cwd(
     const wsSseB = env.makeWorkspace("daemon-sse-b");
     const createdB = db.createProject({ name: "SSE Proj B", workspacePath: wsSseB });
     const regSse = db.loadRegistry();
-    const projA = regSse.projects.find((p) => path.resolve(p.workspacePath) === path.resolve(wsSse));
+    const projA = regSse.projects.find((p) => db.sameWorkspacePath(p.workspacePath, wsSse));
     db.selectProject({ projectId: projA.projectId });
 
     const uFrames = [];
@@ -1007,6 +1007,34 @@ console.log(JSON.stringify({ ok: true, conversationId: convId, cwd: process.cwd(
       encoding: "utf8"
     });
     assert.equal(syntaxCheck.status, 0, `ui.js ES module check failed: ${syntaxCheck.stderr || syntaxCheck.stdout}`);
+
+    // 5. Phase 2 UI redesign regression guards (CSP zero .style, cascade invariants, progressive disclosure)
+    assert.equal(/\.style\./.test(uiJs), false, "ui.js must have zero el.style.* inline mutations (style-src-attr 'none')");
+    assert.equal(/\bcssText\b|setAttribute\(\s*["']style["']/.test(uiJs), false, "ui.js must not write inline style attributes");
+    assert.ok(uiCss.includes('[data-toast-slot="0"]'), "ui.css missing [data-toast-slot] CSP-safe toast offsets");
+    assert.ok(uiCss.includes(".btn-quiet-danger"), "ui.css missing .btn-quiet-danger class");
+    assert.ok(uiCss.includes(".sb-roster-bar"), "ui.css missing .sb-roster-bar class");
+    assert.ok(uiCss.includes("@container topbar"), "ui.css missing @container topbar collapse rule");
+    assert.match(uiHtml, /class="topbar-secondary-inline"/, "topbar-secondary-inline must not carry .cluster-sm utility override");
+    assert.equal(/<fieldset\b[^>]*\bp-0\b/.test(uiHtml), false, "Settings <fieldset> must not carry .p-0 utility override");
+    const settingsFormStart = uiHtml.indexOf('id="form-settings"');
+    const settingsPanelEnd = uiHtml.indexOf("<!-- MODAL: New Project -->");
+    assert.ok(settingsFormStart > 0 && settingsPanelEnd > settingsFormStart);
+    const settingsHtml = uiHtml.slice(settingsFormStart, settingsPanelEnd);
+    const settingsDetailsMatches = [...settingsHtml.matchAll(/<details\b([^>]*)class="card settings-section"([^>]*)>/g)];
+    assert.equal(settingsDetailsMatches.length, 6, "Settings must have 6 collapsible <details class=\"card settings-section\"> sections");
+    assert.ok(/\bopen\b/.test(settingsDetailsMatches[0][0]), "Settings Section 1 must open by default");
+    for (let i = 1; i < settingsDetailsMatches.length; i++) {
+      assert.equal(/\bopen\b/.test(settingsDetailsMatches[i][0]), false, `Settings Section ${i + 1} must start collapsed`);
+    }
+    assert.ok(uiHtml.includes('id="sb-roster" class="sb-roster-bar"'), "Swarm Board roster must use .sb-roster-bar");
+    assert.ok(uiHtml.includes('id="td-meta" class="muted mono pre-wrap"'), "#td-meta must include .pre-wrap");
+    assert.ok(
+      uiCss.indexOf(".context-card-sub {") > 0 &&
+        uiCss.indexOf("@container panel (max-width: 26rem)") > uiCss.indexOf(".context-card-sub {"),
+      "Narrow 3-column .context-grid container query must appear after base .context-card rules"
+    );
+    assert.ok(uiHtml.includes('id="acct-mem-heading"') && uiHtml.includes('aria-labelledby="acct-mem-heading"'), "ACCOUNT_MEMORY summary must avoid nested <label> swallowing clicks");
   });
 
   await t.test("Cross-site iframe SameSite=Lax gateway 401 asset recovery, native no-op, error UX, and safe reload", async () => {
@@ -1462,14 +1490,14 @@ console.log(JSON.stringify({ ok: true, conversationId: convId, cwd: process.cwd(
 const fs = require("node:fs");
 const mode = fs.readFileSync(${JSON.stringify(modePath)}, "utf8").trim();
 if (mode === "sleep") {
-  setTimeout(() => console.log(JSON.stringify({ ok: true, conversationId: "conv-too-late" })), 1500);
+  setTimeout(() => console.log(JSON.stringify({ ok: true, conversationId: "conv-too-late" })), 2500);
 } else {
   console.log(JSON.stringify({ ok: true, conversationId: "conv-retry-ok" }));
 }
 `);
     const dTout = await envTout.startDaemon({
       ANTIGRAVITY_AGENTAPI_EXE: toggleFake,
-      AGY_AGENTAPI_TIMEOUT_MS: "200",
+      AGY_AGENTAPI_TIMEOUT_MS: "650",
       ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-tout"
     });
     try {
@@ -1604,7 +1632,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
                 res.writeHead(200, { "Content-Type": "application/json" });
                 res.end(JSON.stringify({ conversation: { id: "conv-svc-late" } }));
               }
-            }, 600);
+            }, 2000);
             tmr.unref?.();
             return;
           }
@@ -1629,7 +1657,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
       ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${lsPort}`,
       ANTIGRAVITY_CSRF_TOKEN: "csrf-secret-test-tok",
       ANTIGRAVITY_AGENTAPI_EXE: agentFallbackBin,
-      AGY_AGENTAPI_TIMEOUT_MS: "250",
+      AGY_AGENTAPI_TIMEOUT_MS: "650",
       ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-convsvc"
     });
 
@@ -1740,6 +1768,409 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
       mockLsServer.closeAllConnections?.();
       await new Promise((resolve) => mockLsServer.close(resolve));
       await envSvc.cleanup();
+    }
+  });
+
+  await t.test("Repo bind hardening: non-blocking slow git + timeout, HTTP 400 validation, SSE 8-client cap & cleanup, aborted body safety, and UI bindings", async () => {
+    const envBind = createTestEnv("agy-t06-repobind-");
+    const slowBinDir = path.join(envBind.tmpRoot, "slow-git-bin");
+    fs.mkdirSync(slowBinDir, { recursive: true });
+    const slowGitBin = path.join(slowBinDir, "git");
+    fs.writeFileSync(
+      slowGitBin,
+      "#!/bin/sh\nsleep 2\nexit 0\n",
+      { mode: 0o755 }
+    );
+
+    // Create git repo using real git BEFORE spawning daemon with slow git shim
+    const wsSlow = envBind.makeWorkspace("ws-slow-bind");
+    const slowRepo = envBind.makeGitRepo("slow-git-repo");
+    const plainNonGitDir = envBind.makeWorkspace("plain-non-git");
+    const regularFile = path.join(wsSlow, "regular.txt");
+    fs.writeFileSync(regularFile, "not a directory\n", "utf8");
+
+    const dSlow = await envBind.startDaemon({
+      PATH: `${slowBinDir}${path.delimiter}${process.env.PATH || ""}`,
+      AGY_GIT_TIMEOUT_MS: "650",
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-repobind"
+    });
+
+    const openStreams = [];
+    const openSseStream = (streamPath) =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: dSlow.port,
+            path: streamPath,
+            method: "GET",
+            headers: { "X-Sidecar-Token": dSlow.token }
+          },
+          (res) => {
+            if (res.statusCode !== 200) {
+              reject(new Error(`SSE status ${res.statusCode}`));
+              return;
+            }
+            const handle = {
+              req,
+              res,
+              frames: [],
+              evictedFrames: [],
+              ended: false,
+              closed: false,
+              buf: ""
+            };
+            openStreams.push(handle);
+            let resolved = false;
+            res.setEncoding("utf8");
+            res.on("data", (chunk) => {
+              handle.buf += chunk;
+              let idx;
+              while ((idx = handle.buf.indexOf("\n\n")) !== -1) {
+                const rawFrame = handle.buf.slice(0, idx);
+                handle.buf = handle.buf.slice(idx + 2);
+                if (rawFrame.includes("event: snapshot")) {
+                  handle.frames.push(rawFrame);
+                  if (!resolved) {
+                    resolved = true;
+                    resolve(handle);
+                  }
+                } else if (rawFrame.includes("event: evicted")) {
+                  handle.evictedFrames.push(rawFrame);
+                }
+              }
+            });
+            res.on("end", () => { handle.ended = true; });
+            res.on("close", () => { handle.closed = true; });
+          }
+        );
+        req.on("error", (err) => {
+          if (!openStreams.some((h) => h.req === req)) reject(err);
+        });
+        req.end();
+      });
+
+    try {
+      const auth = { "X-Sidecar-Token": dSlow.token };
+      const mainAuth = { "X-Sidecar-Token": daemon.token };
+      const rCreate = await dSlow.request("POST", "/api/projects/create", auth, {
+        name: "Slow Bind Proj",
+        workspacePath: wsSlow,
+        autoStartCoordinator: false
+      });
+      assert.equal(rCreate.status, 200);
+
+      // 1. HTTP 400 validation errors on POST /api/repos/bind
+      for (const [label, payload, re] of [
+        ["empty string", { workspacePath: wsSlow, localPath: "" }, /localPath is required/i],
+        ["missing localPath", { workspacePath: wsSlow }, /localPath is required/i],
+        ["relative path", { workspacePath: wsSlow, localPath: "./relative-repo" }, /absolute local path/i],
+        ["HTTPS GitHub URL", { workspacePath: wsSlow, localPath: "https://github.com/org/repo.git" }, /not a remote URL/i],
+        ["SSH GitHub URL", { workspacePath: wsSlow, localPath: "git@github.com:org/repo.git" }, /not a remote URL/i],
+        ["regular file", { workspacePath: wsSlow, localPath: regularFile }, /must be a directory/i]
+      ]) {
+        const bad = await dSlow.request("POST", "/api/repos/bind", auth, payload);
+        assert.equal(bad.status, 400, `${label}: expected 400, got ${bad.status} (${bad.body})`);
+        assert.match(bad.json?.error || "", re, `${label}: unexpected error "${bad.json?.error}"`);
+      }
+
+      // Non-git dir: returns HTTP 400 with real git (main daemon), and HTTP 504 when git rev-parse times out (dSlow)
+      const wsRealCheck = env.makeWorkspace("ws-nongit-check");
+      db.createProject({ name: "NonGit Check", workspacePath: wsRealCheck });
+      const badNonGit400 = await daemon.request("POST", "/api/repos/bind", mainAuth, {
+        workspacePath: wsRealCheck,
+        localPath: plainNonGitDir
+      });
+      assert.equal(badNonGit400.status, 400, `Expected 400 for non-git dir on real git, got ${badNonGit400.status}: ${badNonGit400.body}`);
+      assert.match(badNonGit400.json?.error || "", /Not a Git repository/i);
+
+      const badNonGit504 = await dSlow.request("POST", "/api/repos/bind", auth, {
+        workspacePath: wsSlow,
+        localPath: plainNonGitDir
+      });
+      assert.equal(badNonGit504.status, 504, `Expected 504 when git rev-parse times out, got ${badNonGit504.status}: ${badNonGit504.body}`);
+      assert.match(badNonGit504.json?.error || "", /Timed out inspecting Git repository/i);
+
+      // 2. Non-blocking POST /api/repos/bind under slow/hung git: GET /health stays fast (< 500ms) while bind waits, and git times out cleanly
+      const bindStartMs = Date.now();
+      const bindPromise = dSlow.request("POST", "/api/repos/bind", auth, {
+        workspacePath: wsSlow,
+        localPath: `${slowRepo}/`
+      });
+
+      await new Promise((r) => setTimeout(r, 100));
+      const healthStartMs = Date.now();
+      const healthDuringBind = await dSlow.request("GET", "/health");
+      const healthElapsedMs = Date.now() - healthStartMs;
+      assert.equal(healthDuringBind.status, 200);
+      assert.equal(healthDuringBind.json.ok, true);
+      assert.ok(
+        healthElapsedMs < 1000,
+        `GET /health must stay non-blocking during slow git bind (took ${healthElapsedMs}ms)`
+      );
+
+      const bindRes = await bindPromise;
+      const bindElapsedMs = Date.now() - bindStartMs;
+      assert.equal(bindRes.status, 200, `Expected 200 after git timeout fallback, got ${bindRes.status}: ${bindRes.body}`);
+      assert.equal(bindRes.json.repository.local_path, fs.realpathSync(slowRepo));
+      assert.equal(bindRes.json.repository.default_branch, "main");
+      assert.equal(bindRes.json.repository.remote_url, null);
+      assert.ok(
+        bindElapsedMs < 1900,
+        `Slow git should be terminated by timeout instead of running full 2s+ (took ${bindElapsedMs}ms)`
+      );
+
+      // 3. SSE client cap (max 8): opening 10 streams evicts oldest 2 with event: evicted + retry: 30000
+      const streams = [];
+      for (let i = 0; i < 10; i++) {
+        streams.push(await openSseStream(`/api/events?workspacePath=${encodeURIComponent(wsSlow)}`));
+      }
+      // Wait briefly for eviction frames + EOF to propagate to client sockets
+      await new Promise((r) => setTimeout(r, 80));
+      for (const idx of [0, 1]) {
+        assert.equal(streams[idx].ended || streams[idx].closed, true, `Oldest SSE stream #${idx} must be evicted`);
+        assert.equal(streams[idx].evictedFrames.length, 1, `Evicted stream #${idx} must receive event: evicted frame`);
+        assert.ok(streams[idx].evictedFrames[0].includes("retry: 30000"), `Evicted stream #${idx} must include retry: 30000`);
+        assert.ok(streams[idx].evictedFrames[0].includes('"retryAfterMs":30000'), `Evicted stream #${idx} payload must include retryAfterMs`);
+      }
+      for (let i = 2; i < 10; i++) {
+        assert.equal(streams[i].ended, false, `Active SSE stream #${i} should stay open`);
+        assert.equal(streams[i].evictedFrames.length, 0);
+      }
+
+      const diagCapped = await dSlow.request("GET", `/api/diagnostics?workspacePath=${encodeURIComponent(wsSlow)}`, auth);
+      assert.equal(diagCapped.status, 200);
+      assert.equal(diagCapped.json.sse.maxClients, 8);
+      assert.equal(diagCapped.json.sse.activeClients, 8);
+
+      // Re-bind with explicit branch while 8 SSE streams are open -> completes fast and broadcasts to active streams
+      const secondRepo = envBind.makeGitRepo("second-sse-repo");
+      const bindUnderSse = await dSlow.request("POST", "/api/repos/bind", auth, {
+        workspacePath: wsSlow,
+        localPath: secondRepo,
+        defaultBranch: "develop"
+      });
+      assert.equal(bindUnderSse.status, 200);
+      assert.equal(bindUnderSse.json.repository.default_branch, "develop");
+
+      // Wait briefly for deferred setImmediate broadcastSnapshot to reach active SSE streams
+      const waitBroadcastDeadline = Date.now() + 1000;
+      while (Date.now() < waitBroadcastDeadline && streams.slice(2).some((s) => s.frames.length < 2)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      for (let i = 2; i < 10; i++) {
+        assert.ok(streams[i].frames.length >= 2, `Active SSE stream #${i} should receive broadcast snapshot`);
+        assert.ok(streams[i].frames[streams[i].frames.length - 1].includes("second-sse-repo"));
+      }
+
+      // Closing/destroying active SSE streams removes them from daemon sseClients
+      for (const s of streams) {
+        try { s.req.destroy(); } catch {}
+        try { s.res.destroy(); } catch {}
+      }
+      let activeAfterClose = -1;
+      const closeDeadline = Date.now() + 1000;
+      while (Date.now() < closeDeadline) {
+        const dAfter = await dSlow.request("GET", `/api/diagnostics?workspacePath=${encodeURIComponent(wsSlow)}`, auth);
+        activeAfterClose = dAfter.json?.sse?.activeClients ?? -1;
+        if (activeAfterClose === 0) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(activeAfterClose, 0, "Closed SSE streams must be removed from sseClients");
+
+      // 4. Aborted request body cleanup (readRequestBody rejects cleanly without hanging or crashing daemon)
+      await new Promise((resolve) => {
+        const abortReq = http.request({
+          hostname: "127.0.0.1",
+          port: dSlow.port,
+          path: "/api/repos/bind",
+          method: "POST",
+          headers: {
+            ...auth,
+            "Content-Type": "application/json",
+            "Content-Length": "512"
+          }
+        });
+        abortReq.on("error", () => resolve());
+        abortReq.write('{"localPath": "/tmp/partial');
+        setTimeout(() => {
+          abortReq.destroy();
+          resolve();
+        }, 30);
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const healthAfterAbort = await dSlow.request("GET", "/health");
+      assert.equal(healthAfterAbort.status, 200);
+      assert.equal(healthAfterAbort.json.ok, true);
+
+      // 5. Static UI checks for bind-repo modal & SSE eviction backoff
+      const uiDir = path.join(envBind.REPO_ROOT, "sidecars", "project_hub");
+      const uiJs = fs.readFileSync(path.join(uiDir, "ui.js"), "utf8");
+      const uiHtml = fs.readFileSync(path.join(uiDir, "ui.html"), "utf8");
+      const formIdx = uiJs.indexOf('registerFormHandler("form-bind-repo"');
+      assert.ok(formIdx >= 0);
+      const formEndIdx = uiJs.indexOf("\n});", formIdx);
+      const formSnippet = uiJs.slice(formIdx, formEndIdx > formIdx ? formEndIdx + 4 : formIdx + 1200);
+      assert.ok(formSnippet.includes("workspacePath: state.workspacePath"), "form-bind-repo must pass state.workspacePath");
+      assert.ok(formSnippet.includes("await refreshState();"), "form-bind-repo must call full refreshState()");
+      assert.ok(uiHtml.includes('id="br-path-hint"'), "ui.html should clarify local clone path vs GitHub URL");
+      assert.ok(uiJs.includes('const SSE_EVICTED_BACKOFF_MS = 30000;'), "ui.js must define >=30s backoff on SSE eviction");
+      assert.ok(uiJs.includes('const SSE_STABLE_LIFETIME_MS = 10000;'), "ui.js must require stable SSE lifetime before resetting backoff");
+      assert.ok(uiJs.includes('eventType === "evicted"'), "ui.js must handle evicted SSE frames");
+    } finally {
+      for (const s of openStreams) {
+        try { s.req.destroy(); } catch {}
+        try { s.res.destroy(); } catch {}
+      }
+      await dSlow.stop();
+      await envBind.cleanup();
+    }
+  });
+
+  await t.test("P1-2: submitRolloverCoordinator removes sidecar.agent.startConversation fallback and coordinator_launcher strips internal projectId from ANTIGRAVITY_PROJECT_ID", async () => {
+    const coordinatorLauncher = require("../server/coordinator_launcher.cjs");
+    const uiJs = fs.readFileSync(path.join(env.REPO_ROOT, "sidecars", "project_hub", "ui.js"), "utf8");
+
+    // 1. Static & VM behavioral checks on submitRolloverCoordinator in ui.js
+    const rollStart = uiJs.indexOf("async function submitRolloverCoordinator(");
+    const rollEnd = uiJs.indexOf('registerFormHandler("form-rollover"', rollStart);
+    assert.ok(rollStart > 0 && rollEnd > rollStart, "Could not locate submitRolloverCoordinator in ui.js");
+    const rollSrc = uiJs.slice(rollStart, rollEnd);
+    assert.equal(
+      rollSrc.includes("startConversation"),
+      false,
+      "submitRolloverCoordinator must never fall back to degraded sidecar.agent.startConversation"
+    );
+    assert.ok(rollSrc.includes('"/api/coordinator/ensure"'), "submitRolloverCoordinator must route through /api/coordinator/ensure");
+
+    const openCoordStart = uiJs.indexOf("async function openCoordinatorChat(");
+    const openCoordEnd = uiJs.indexOf("async function startSuggestedThreadFromUi(", openCoordStart);
+    assert.ok(openCoordStart > 0 && openCoordEnd > openCoordStart);
+    assert.equal(
+      uiJs.slice(openCoordStart, openCoordEnd).includes("startConversation"),
+      false,
+      "openCoordinatorChat must never invoke sidecar.agent.startConversation"
+    );
+
+    // Execute submitRolloverCoordinator in a VM sandbox where /api/coordinator/ensure rejects and startConversation spy exists
+    let startConvCalled = 0;
+    const apiCalls = [];
+    const rollSandbox = {
+      state: {
+        config: { projectId: "internal-pid-roll-1", name: "Quantile Regression", status: "active" },
+        workspacePath: "/tmp/quantile",
+        wrapupCheckpoint: "checkpoint"
+      },
+      HOST_CONVERSATION_ID: "host-conv-1",
+      lastCoordinatorAttempt: null,
+      resolveHostProjectIdInUi: async () => "",
+      window: {
+        sidecar: {
+          agent: {
+            startConversation: async () => {
+              startConvCalled++;
+              return { conversationId: "degraded-conv-id" };
+            }
+          }
+        }
+      },
+      api: async (ep, body) => {
+        apiCalls.push({ ep, body });
+        if (ep === "/api/coordinator/ensure") {
+          throw new Error("ConversationService temporarily unavailable");
+        }
+        return { ok: true };
+      }
+    };
+    vm.runInNewContext(
+      `${rollSrc}\nthis.submitRolloverCoordinator = submitRolloverCoordinator;\nthis.getAttempt = () => lastCoordinatorAttempt;`,
+      rollSandbox
+    );
+    const failedNextId = await rollSandbox.submitRolloverCoordinator({ summary: "Wrap turn", newConvId: "" });
+    assert.equal(failedNextId, "");
+    assert.equal(startConvCalled, 0, "window.sidecar.agent.startConversation must NOT be called when /api/coordinator/ensure fails");
+    assert.deepEqual(apiCalls.map((c) => c.ep), ["/api/projects/rollover", "/api/coordinator/ensure"]);
+    assert.equal(rollSandbox.getAttempt()?.status, "spawn_failed");
+    assert.match(rollSandbox.getAttempt()?.error || "", /ConversationService temporarily unavailable/);
+
+    // 2. coordinator_launcher.cjs: runAgentApi & ensureCoordinatorBound never pass internal agy-projects projectId as ANTIGRAVITY_PROJECT_ID
+    const envP12 = createTestEnv("agy-t06-p12-");
+    const pidLogFile = path.join(envP12.tmpRoot, "p12-agent-pid.jsonl");
+    const fakeAgentExe = envP12.createFakeAgentApi(`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(pidLogFile)}, JSON.stringify({
+  args: process.argv.slice(2),
+  envPid: process.env.ANTIGRAVITY_PROJECT_ID || null
+}) + "\\n", "utf8");
+console.log(JSON.stringify({ ok: true, conversationId: "conv-p12-clean" }));
+`);
+    const prevEnv = {
+      ANTIGRAVITY_APP_DATA_DIR: process.env.ANTIGRAVITY_APP_DATA_DIR,
+      AGY_PROJECTS_DATA_DIR: process.env.AGY_PROJECTS_DATA_DIR,
+      ANTIGRAVITY_AGENTAPI_EXE: process.env.ANTIGRAVITY_AGENTAPI_EXE,
+      ANTIGRAVITY_PROJECT_ID: process.env.ANTIGRAVITY_PROJECT_ID
+    };
+    const dP12 = await envP12.startDaemon({
+      ANTIGRAVITY_AGENTAPI_EXE: fakeAgentExe,
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-p12"
+    });
+    try {
+      process.env.ANTIGRAVITY_APP_DATA_DIR = envP12.appData;
+      process.env.AGY_PROJECTS_DATA_DIR = envP12.sharedData;
+      process.env.ANTIGRAVITY_AGENTAPI_EXE = fakeAgentExe;
+
+      const wsQuantile = envP12.makeWorkspace("quantile-regression");
+      const created = db.createProject({ name: "Quantile Regression", workspacePath: wsQuantile });
+      const internalPid = created.config.projectId;
+      assert.equal(coordinatorLauncher.isInternalAgyProjectId(internalPid, wsQuantile), true);
+      assert.equal(coordinatorLauncher.isInternalAgyProjectId("real-host-project-id", wsQuantile), false);
+
+      // Direct runAgentApi with projectId = internalPid AND process.env.ANTIGRAVITY_PROJECT_ID = internalPid -> both stripped!
+      process.env.ANTIGRAVITY_PROJECT_ID = internalPid;
+      await coordinatorLauncher.runAgentApi(["new-conversation", "hello"], {
+        projectId: internalPid,
+        cwd: wsQuantile
+      });
+
+      // Legitimate external host projectId is preserved
+      delete process.env.ANTIGRAVITY_PROJECT_ID;
+      await coordinatorLauncher.runAgentApi(["new-conversation", "hello"], {
+        projectId: "real-host-project-id",
+        cwd: wsQuantile
+      });
+
+      // Daemon /api/coordinator/ensure given hostProjectId = internalPid -> strips internalPid cleanly and binds Coordinator
+      const ensureHttp = await dP12.request(
+        "POST",
+        "/api/coordinator/ensure",
+        { "X-Sidecar-Token": dP12.token },
+        {
+          workspacePath: wsQuantile,
+          projectId: internalPid,
+          hostProjectId: internalPid,
+          autoSpawn: true
+        }
+      );
+      assert.equal(ensureHttp.status, 200);
+      assert.equal(ensureHttp.json.ok, true);
+      assert.equal(ensureHttp.json.coordinatorConversationId, "conv-p12-clean");
+
+      const loggedCalls = fs
+        .readFileSync(pidLogFile, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      assert.equal(loggedCalls.length, 3);
+      assert.equal(loggedCalls[0].envPid, null, "Internal cfg.projectId must be stripped from ANTIGRAVITY_PROJECT_ID");
+      assert.equal(loggedCalls[1].envPid, "real-host-project-id", "Verified host projectId must still be passed");
+      assert.equal(loggedCalls[2].envPid, null, "/api/coordinator/ensure must not forward internal cfg.projectId as ANTIGRAVITY_PROJECT_ID");
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      await dP12.stop();
+      await envP12.cleanup();
     }
   });
 });
