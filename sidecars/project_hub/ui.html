@@ -20,7 +20,7 @@
       <span id="status-badge" class="badge">No Project</span>
     </div>
     <div class="topbar-right">
-      <div class="topbar-secondary-inline cluster-sm">
+      <div class="topbar-secondary-inline">
         <button type="button" id="swarm-status-pill" class="badge swarm-pill-btn" aria-label="Open Swarm Board" title="Click to open Swarm Board" hidden>Swarm: 0 working</button>
         <button type="button" id="btn-open-coordinator" class="small" disabled>Open Chat</button>
         <button type="button" id="btn-new-project" class="primary small"><span aria-hidden="true">+</span> New</button>
@@ -55,21 +55,21 @@
           <div id="overview-welcome-card" hidden></div>
           <div id="overview-dashboard" hidden>
             <div id="overview-banners"></div>
-            <div class="card">
+            <div class="card ov-hero-card">
               <div class="card-header">
                 <div class="min-w-0">
                   <h2 class="card-title" id="ov-project-name">Project</h2>
-                  <div id="ov-ws-path" class="muted mono mt-xs break-anywhere"></div>
+                  <div id="ov-ws-path" class="muted mono ov-ws-path"></div>
                 </div>
                 <div class="cluster-sm cluster-nowrap">
                   <button type="button" id="btn-pause-resume" class="small">Pause</button>
                   <button type="button" id="btn-rollover-coordinator" class="small" disabled title="Archive current Coordinator chat and start a fresh session">New Session</button>
                 </div>
               </div>
-              <form id="form-inline-goal" action="#" method="post" aria-labelledby="ov-goal-label" class="stack-xs">
-                <label for="ov-goal-input" id="ov-goal-label" class="muted text-xs font-semibold">Goal</label>
-                <div class="cluster">
-                  <input type="text" id="ov-goal-input" name="goal" class="flex-1 min-w-0" placeholder="Add a 1-sentence goal to keep every task aligned...">
+              <form id="form-inline-goal" action="#" method="post" aria-labelledby="ov-goal-label" class="ov-goal-form">
+                <label for="ov-goal-input" id="ov-goal-label" class="sr-only">Goal</label>
+                <div class="cluster-sm">
+                  <input type="text" id="ov-goal-input" name="goal" class="flex-1 min-w-0 ov-goal-input" placeholder="Goal: 1-sentence objective to keep tasks aligned...">
                   <button type="submit" id="btn-save-inline-goal" class="primary small" hidden>Save</button>
                 </div>
               </form>
@@ -90,11 +90,11 @@
       <div role="tabpanel" id="panel-threads" aria-labelledby="tab-threads" hidden="until-found">
         <div class="panel-inner">
           <h2 class="sr-only">Worker Threads</h2>
-          <div class="row-between cluster">
-            <search aria-label="Filter worker threads">
-              <div class="cluster">
-                <div class="cluster-sm">
-                  <label for="filter-bucket" class="muted">Bucket:</label>
+          <div class="threads-toolbar">
+            <search aria-label="Filter worker threads" class="threads-filter-search">
+              <div class="threads-filter-grid">
+                <div class="threads-filter-cell">
+                  <label for="filter-bucket" class="muted">Bucket</label>
                   <select id="filter-bucket" name="bucket">
                     <option value="all">All Active</option>
                     <option value="suggested">Suggested</option>
@@ -107,14 +107,14 @@
                     <option value="resolved">Resolved</option>
                   </select>
                 </div>
-                <div class="cluster-sm">
-                  <label for="filter-repo" class="muted">Repo:</label>
+                <div class="threads-filter-cell" id="filter-repo-wrap">
+                  <label for="filter-repo" class="muted">Repo</label>
                   <select id="filter-repo" name="repo">
                     <option value="all">All Repos</option>
                   </select>
                 </div>
-                <div class="cluster-sm">
-                  <label for="filter-role" class="muted">Role:</label>
+                <div class="threads-filter-cell">
+                  <label for="filter-role" class="muted">Role</label>
                   <select id="filter-role" name="role">
                     <option value="all">All Roles</option>
                     <option value="explorer">explorer</option>
@@ -123,8 +123,8 @@
                     <option value="pr-fixer">pr-fixer</option>
                   </select>
                 </div>
-                <div class="cluster-sm">
-                  <label for="filter-mode" class="muted">Mode:</label>
+                <div class="threads-filter-cell">
+                  <label for="filter-mode" class="muted">Mode</label>
                   <select id="filter-mode" name="mode">
                     <option value="all">All Modes</option>
                     <option value="share">share</option>
@@ -135,8 +135,8 @@
                 </div>
               </div>
             </search>
-            <div class="cluster-sm">
-              <button type="button" id="btn-start-all" class="small"><span aria-hidden="true">▶▶</span> Start All Suggested</button>
+            <div class="threads-toolbar-actions cluster-sm">
+              <button type="button" id="btn-start-all" class="small" hidden><span aria-hidden="true">▶▶</span> Start All Suggested</button>
               <button type="button" id="btn-propose-thread" class="primary small"><span aria-hidden="true">+</span> Propose Thread</button>
             </div>
           </div>
@@ -149,17 +149,17 @@
         <div class="panel-inner">
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title">Project Library &amp; Contextual Hybrid RAG</h2>
+              <h2 class="card-title">Knowledge Library</h2>
               <span id="lib-mode-badge" class="badge">Pinned</span>
             </div>
             <p class="muted m-0" id="lib-stats-line"></p>
-            <div class="field mt-sm">
+            <div class="field mt-xs">
               <label for="lib-token-progress" id="lib-progress-label">Inline Pinning Budget</label>
               <progress id="lib-token-progress" max="15000" value="0"></progress>
             </div>
-            <div id="upload-dropzone" class="dropzone">
+            <div id="upload-dropzone" class="dropzone mt-xs">
               <button type="button" id="btn-upload-pick" class="dropzone-trigger">
-                Drop files or folders here, or click to ingest into <code>.agy-project/library/inputs/</code> (30 MB default / 45 MB large upload; PDF &le;100p visual+text, 101&ndash;1000p text-only)
+                Drop files or folders here, or click to upload
               </button>
               <input type="file" id="file-input" name="libraryFiles" class="sr-only" tabindex="-1" aria-hidden="true" multiple>
             </div>
@@ -167,35 +167,40 @@
               <progress id="upload-progress-bar" class="upload-progress-bar w-full" max="100" value="0"></progress>
               <span id="upload-progress-text" class="text-xs text-muted"></span>
             </div>
-            <div class="checkbox-row mt-sm mb-xs">
-              <input type="checkbox" id="chk-allow-large-local" name="allowLargeLocal">
-              <label for="chk-allow-large-local" class="muted">Allow large upload / local file ingest (up to 45 MB upload / 200 MB local path)</label>
-            </div>
-            <form id="form-ingest-path" action="#" method="post" class="cluster-sm mt-sm">
-              <label for="lib-local-path" class="muted">Local Path:</label>
-              <input type="text" id="lib-local-path" name="sourcePath" class="flex-grow-min min-w-0" required aria-invalid="false" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/absolute/path/to/local/file.pdf">
-              <button type="submit" id="btn-ingest-path" class="small">Ingest Path</button>
-            </form>
+            <details class="mt-xs lib-more-ingest">
+              <summary class="muted text-xs">More ingest options (local path &amp; large files)</summary>
+              <div class="stack-sm mt-xs">
+                <div class="checkbox-row m-0">
+                  <input type="checkbox" id="chk-allow-large-local" name="allowLargeLocal">
+                  <label for="chk-allow-large-local" class="muted">Allow large upload / local file ingest (up to 45 MB upload / 200 MB local path; PDF &le;100p visual+text)</label>
+                </div>
+                <form id="form-ingest-path" action="#" method="post" class="cluster-sm">
+                  <label for="lib-local-path" class="muted">Local Path:</label>
+                  <input type="text" id="lib-local-path" name="sourcePath" class="flex-grow-min min-w-0" required aria-invalid="false" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/absolute/path/to/local/file.pdf">
+                  <button type="submit" id="btn-ingest-path" class="small">Ingest Path</button>
+                </form>
+              </div>
+            </details>
           </div>
 
           <div class="card">
             <div class="card-header">
-              <h3 class="card-title" id="rag-search-heading">Hybrid Retrieval Tester (RRF: Dense Embeddings + FTS5 BM25)</h3>
-              <button type="button" id="btn-reindex" class="small">Re-index Library</button>
+              <h3 class="card-title" id="rag-search-heading">Search Library</h3>
+              <button type="button" id="btn-reindex" class="small">Re-index</button>
             </div>
             <search>
               <form id="form-rag-search" action="#" method="get" aria-labelledby="rag-search-heading" class="cluster-sm">
-                <label for="rag-query" class="muted">Query:</label>
-                <input type="search" id="rag-query" name="query" class="flex-1 min-w-0" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="Search specs, docs, symbols, or thread deliverables...">
-                <button type="submit" id="btn-rag-search" class="primary">Search</button>
+                <label for="rag-query" class="sr-only">Search query</label>
+                <input type="search" id="rag-query" name="query" class="flex-1 min-w-0" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="Search specs, docs, symbols, or deliverables...">
+                <button type="submit" id="btn-rag-search" class="primary small">Search</button>
               </form>
             </search>
-            <ul id="rag-results" class="list-reset stack-sm mt-md"></ul>
+            <ul id="rag-results" class="list-reset stack-sm mt-sm rag-results"></ul>
           </div>
 
           <div class="card">
             <div class="card-header">
-              <h3 class="card-title">Ingested Assets (Inputs &amp; Thread Outputs)</h3>
+              <h3 class="card-title">Library Files</h3>
               <div class="cluster-sm">
                 <label for="filter-lib-category" class="muted">Category:</label>
                 <select id="filter-lib-category" name="libCategory">
@@ -215,7 +220,7 @@
         <div class="panel-inner">
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title"><label for="mem-instructions-editor">Standing Project Instructions (&le;16,000 chars)</label></h2>
+              <h2 class="card-title"><label for="mem-instructions-editor">Standing Project Instructions</label></h2>
               <span id="mem-inst-counter" class="badge">0 / 16,000</span>
             </div>
             <div id="banner-mem-inst-conflict" class="conflict-banner" role="status" hidden></div>
@@ -223,13 +228,13 @@
             <div id="mem-inst-lint-hint" class="muted text-xs mt-xs"></div>
             <div class="row-between mt-sm">
               <span class="muted">Injected at Tier 1 into Coordinator &amp; every Worker Thread turn.</span>
-              <button type="button" id="btn-save-mem-instructions" class="primary small">Save Instructions</button>
+              <button type="button" id="btn-save-mem-instructions" class="small">Save Instructions</button>
             </div>
           </div>
 
           <div class="card">
             <div class="card-header">
-              <h2 class="card-title"><label for="mem-index-editor">MEMORY.md Anchor Index (&le;200 lines / &le;16,000 chars)</label></h2>
+              <h2 class="card-title"><label for="mem-index-editor">MEMORY.md Anchor Index</label></h2>
               <span id="mem-meter" class="badge">0 / 200 lines</span>
             </div>
             <div id="banner-mem-index-conflict" class="conflict-banner" role="status" hidden></div>
@@ -238,7 +243,7 @@
               <span class="muted">Injected into Coordinator &amp; Worker Threads on startup and refreshed when SHA-256 changes.</span>
               <div class="cluster-sm">
                 <button type="button" id="btn-consolidate-mem" class="small">Consolidate &amp; Deduplicate</button>
-                <button type="button" id="btn-save-mem-index" class="primary small">Save MEMORY.md</button>
+                <button type="button" id="btn-save-mem-index" class="small">Save MEMORY.md</button>
               </div>
             </div>
           </div>
@@ -251,22 +256,24 @@
             <ul id="memory-topics-list" class="list-reset stack-sm"></ul>
           </div>
 
-          <div class="card">
-            <div class="card-header">
-              <h3 class="card-title"><label for="acct-mem-editor">Cross-Project <code>ACCOUNT_MEMORY.md</code></label></h3>
-              <span id="acct-mem-isolation-badge" class="badge">Isolated (Off)</span>
+          <details id="acct-mem-details" class="card settings-section">
+            <summary class="settings-section-summary">
+              <h3 id="acct-mem-heading" class="card-title m-0">Cross-Project <code>ACCOUNT_MEMORY.md</code></h3>
+              <span id="acct-mem-isolation-badge" class="badge settings-summary-meta">Isolated (Off)</span>
+            </summary>
+            <div class="settings-section-body stack-sm">
+              <div id="banner-acct-mem-conflict" class="conflict-banner" role="status" hidden></div>
+              <textarea id="acct-mem-editor" name="accountMemory" rows="5" aria-labelledby="acct-mem-heading"></textarea>
+              <div class="checkbox-row m-0">
+                <input type="checkbox" id="mem-toggle-acct-mem" name="memUseAccountMemory">
+                <label for="mem-toggle-acct-mem">Use Account Memory in this project</label>
+              </div>
+              <div class="row-between">
+                <span class="muted">Shared personal preferences across projects only when enabled above (off by default for strict isolation).</span>
+                <button type="button" id="btn-save-acct-mem" class="small">Save Account Memory</button>
+              </div>
             </div>
-            <div id="banner-acct-mem-conflict" class="conflict-banner" role="status" hidden></div>
-            <textarea id="acct-mem-editor" name="accountMemory" rows="5"></textarea>
-            <div class="checkbox-row m-0 mt-sm">
-              <input type="checkbox" id="mem-toggle-acct-mem" name="memUseAccountMemory">
-              <label for="mem-toggle-acct-mem">Use Account Memory in this project</label>
-            </div>
-            <div class="row-between mt-sm">
-              <span class="muted">Shared personal preferences across projects only when enabled above (off by default for strict isolation).</span>
-              <button type="button" id="btn-save-acct-mem" class="primary small">Save Account Memory</button>
-            </div>
-          </div>
+          </details>
         </div>
       </div>
 
@@ -274,7 +281,7 @@
       <div role="tabpanel" id="panel-prs" aria-labelledby="tab-prs" hidden="until-found">
         <div class="panel-inner">
           <div class="row-between cluster">
-            <h2 class="card-title m-0">Multi-Repo PR Tracker &amp; 60s CI Auto-Fix Watcher</h2>
+            <h2 class="card-title m-0">Repositories &amp; Pull Requests</h2>
             <div class="cluster-sm">
               <button type="button" id="btn-bind-repo" class="small"><span aria-hidden="true">+</span> Bind Repo</button>
               <button type="button" id="btn-sync-prs" class="primary small"><span aria-hidden="true">↻</span> Sync via gh</button>
@@ -295,8 +302,9 @@
             <details class="card settings-section" open>
               <summary class="settings-section-summary">
                 <h2 class="card-title m-0" id="settings-general-heading">1. General &amp; Lifecycle</h2>
+                <span id="set-summary-general" class="settings-summary-meta muted text-xs"></span>
               </summary>
-              <fieldset class="stack-sm mt-sm p-0">
+              <fieldset class="stack-sm">
                 <legend class="sr-only">General &amp; Lifecycle</legend>
                 <div class="cluster-end">
                   <button type="button" id="btn-set-pause-resume" class="small">Pause Project</button>
@@ -326,11 +334,12 @@
             </details>
 
             <!-- 6.2 Models & Routing -->
-            <details class="card settings-section" open>
+            <details class="card settings-section">
               <summary class="settings-section-summary">
                 <h2 class="card-title m-0">2. Models &amp; Routing</h2>
+                <span id="set-summary-models" class="settings-summary-meta muted text-xs">inherit · share</span>
               </summary>
-              <fieldset class="stack-sm mt-sm p-0">
+              <fieldset class="stack-sm">
                 <legend class="sr-only">Models &amp; Routing</legend>
                 <div class="field-grid-3">
                   <div class="field">
@@ -385,12 +394,13 @@
             </details>
 
             <!-- 6.3 Orchestration & Environment -->
-            <details class="card settings-section" open>
+            <details class="card settings-section">
               <summary class="settings-section-summary">
                 <h2 class="card-title m-0">3. Orchestration &amp; Environment</h2>
+                <span id="set-summary-orch" class="settings-summary-meta muted text-xs">Swarm · max 5</span>
               </summary>
-              <div class="stack mt-sm">
-                <fieldset class="stack-sm p-0">
+              <div class="stack settings-section-body">
+                <fieldset class="stack-sm">
                   <legend class="text-sm font-semibold mb-xs">Execution &amp; Concurrency</legend>
                   <div class="field-grid-3">
                     <div class="field">
@@ -434,7 +444,7 @@
                   </div>
                 </fieldset>
 
-                <fieldset class="stack-sm p-0">
+                <fieldset class="stack-sm">
                   <legend class="text-sm font-semibold mb-xs">Memory &amp; Contextual RAG</legend>
                   <div class="row-between cluster">
                     <span class="muted text-xs">Standing Project Instructions &amp; Account Memory are managed in Memory &amp; Rules.</span>
@@ -485,7 +495,7 @@
                   </div>
                 </fieldset>
 
-                <fieldset class="stack-sm p-0">
+                <fieldset class="stack-sm">
                   <legend class="text-sm font-semibold mb-xs">Environment &amp; Repositories</legend>
                   <div class="cluster-end">
                     <button type="button" id="btn-set-bind-repo" class="small"><span aria-hidden="true">+</span> Bind Repo</button>
@@ -541,64 +551,79 @@
           </form>
 
           <!-- 6.4 Plugins & Scheduled Cron Routines -->
-          <div class="card">
-            <h2 class="card-title mb-sm">4. Plugins &amp; Scheduled Cron Routines</h2>
-            <ul id="plugins-list" class="list-reset stack-sm mb-md"></ul>
-            <div class="card-header mt-sm">
-              <h3 class="card-title m-0">Scheduled Cron Routines (30s Runner: Swarm-First + Headless Fallback)</h3>
-              <button type="button" id="btn-new-routine" class="small"><span aria-hidden="true">+</span> Add Routine</button>
+          <details class="card settings-section">
+            <summary class="settings-section-summary">
+              <h2 class="card-title m-0">4. Plugins &amp; Scheduled Cron Routines</h2>
+              <span id="set-summary-routines" class="settings-summary-meta muted text-xs">0 routines</span>
+            </summary>
+            <div class="settings-section-body stack-sm">
+              <ul id="plugins-list" class="list-reset stack-sm"></ul>
+              <div class="card-header mt-xs">
+                <h3 class="card-title m-0">Scheduled Cron Routines</h3>
+                <button type="button" id="btn-new-routine" class="small"><span aria-hidden="true">+</span> Add Routine</button>
+              </div>
+              <ul id="routines-list" class="list-reset stack-sm"></ul>
             </div>
-            <ul id="routines-list" class="list-reset stack-sm"></ul>
-          </div>
+          </details>
 
           <!-- 6.5 Connectors & Runtime Diagnostics -->
-          <div class="card">
-            <div class="card-header">
-              <h2 class="card-title">5. Connectors &amp; Runtime Diagnostics</h2>
-              <button type="button" id="btn-refresh-diagnostics" class="small"><span aria-hidden="true">↻</span> Refresh Diagnostics</button>
+          <details class="card settings-section">
+            <summary class="settings-section-summary">
+              <h2 class="card-title m-0">5. Connectors &amp; Runtime Diagnostics</h2>
+              <span id="set-summary-diagnostics" class="settings-summary-meta muted text-xs"></span>
+            </summary>
+            <div class="settings-section-body stack-sm">
+              <div class="cluster-end">
+                <button type="button" id="btn-refresh-diagnostics" class="small"><span aria-hidden="true">↻</span> Refresh Diagnostics</button>
+              </div>
+              <ul id="connectors-list" class="list-reset stack-sm"></ul>
             </div>
-            <ul id="connectors-list" class="list-reset stack-sm"></ul>
-          </div>
+          </details>
 
           <!-- 6.6 Sharing, RBAC & Point-in-Time Snapshots -->
-          <div class="card">
-            <h2 class="card-title mb-sm">6. Sharing, RBAC &amp; Point-in-Time Snapshots</h2>
-            <div class="cluster cluster-end mb-md">
-              <div class="field m-0 flex-grow-min">
-                <label for="set-visibility">Project Visibility</label>
-                <select id="set-visibility" name="visibility">
-                  <option value="private">Private</option>
-                  <option value="organization">Organization</option>
-                </select>
-              </div>
-              <button type="button" id="btn-save-visibility" class="small">Save Visibility</button>
-            </div>
-            <ul id="members-list" class="list-reset stack-sm mb-sm"></ul>
-            <form id="form-add-member" action="#" method="post" aria-label="Add project member" class="cluster-sm mb-md">
-              <label for="mem-principal" class="muted">Member:</label>
-              <input type="text" id="mem-principal" name="principal" class="flex-grow-min min-w-0" required aria-invalid="false" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="username or email">
-              <label for="mem-role" class="muted">Role:</label>
-              <select id="mem-role" name="role">
-                <option value="editor">Can edit (editor)</option>
-                <option value="viewer">Can view (viewer)</option>
-                <option value="owner">Owner (owner)</option>
-              </select>
-              <button type="submit" id="btn-add-member" class="small"><span aria-hidden="true">+</span> Add Member</button>
-            </form>
-
-            <div class="card-header">
-              <h3 class="card-title m-0">Activity Feed &amp; Point-in-Time Snapshots</h3>
-              <div class="cluster">
-                <span id="snapshots-feed-badge" class="badge">0 in Activity Feed</span>
-                <div class="checkbox-row m-0">
-                  <input type="checkbox" id="chk-feed-only" name="feedOnly">
-                  <label for="chk-feed-only" class="muted">Feed only</label>
+          <details class="card settings-section">
+            <summary class="settings-section-summary">
+              <h2 class="card-title m-0">6. Sharing, RBAC &amp; Point-in-Time Snapshots</h2>
+              <span id="set-summary-sharing" class="settings-summary-meta muted text-xs">Private</span>
+            </summary>
+            <div class="settings-section-body stack-sm">
+              <div class="cluster cluster-end">
+                <div class="field m-0 flex-grow-min">
+                  <label for="set-visibility">Project Visibility</label>
+                  <select id="set-visibility" name="visibility">
+                    <option value="private">Private</option>
+                    <option value="organization">Organization</option>
+                  </select>
                 </div>
-                <button type="button" id="btn-new-snapshot" class="small"><span aria-hidden="true">+</span> Create Snapshot</button>
+                <button type="button" id="btn-save-visibility" class="small">Save Visibility</button>
               </div>
+              <ul id="members-list" class="list-reset stack-sm"></ul>
+              <form id="form-add-member" action="#" method="post" aria-label="Add project member" class="cluster-sm">
+                <label for="mem-principal" class="muted">Member:</label>
+                <input type="text" id="mem-principal" name="principal" class="flex-grow-min min-w-0" required aria-invalid="false" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="username or email">
+                <label for="mem-role" class="muted">Role:</label>
+                <select id="mem-role" name="role">
+                  <option value="editor">Can edit (editor)</option>
+                  <option value="viewer">Can view (viewer)</option>
+                  <option value="owner">Owner (owner)</option>
+                </select>
+                <button type="submit" id="btn-add-member" class="small"><span aria-hidden="true">+</span> Add Member</button>
+              </form>
+
+              <div class="card-header">
+                <h3 class="card-title m-0">Activity Feed &amp; Point-in-Time Snapshots</h3>
+                <div class="cluster">
+                  <span id="snapshots-feed-badge" class="badge">0 in Activity Feed</span>
+                  <div class="checkbox-row m-0">
+                    <input type="checkbox" id="chk-feed-only" name="feedOnly">
+                    <label for="chk-feed-only" class="muted">Feed only</label>
+                  </div>
+                  <button type="button" id="btn-new-snapshot" class="small"><span aria-hidden="true">+</span> Create Snapshot</button>
+                </div>
+              </div>
+              <ul id="snapshots-list" class="list-reset stack-sm"></ul>
             </div>
-            <ul id="snapshots-list" class="list-reset stack-sm"></ul>
-          </div>
+          </details>
         </div>
       </div>
     </div>
@@ -826,7 +851,7 @@
         </div>
       </div>
       <div class="dialog-alert" role="alert" hidden></div>
-      <div id="td-meta" class="muted mono"></div>
+      <div id="td-meta" class="muted mono pre-wrap"></div>
       <section id="td-worktree-section" hidden aria-labelledby="td-wt-heading">
         <div class="row-between mb-xs">
           <h3 id="td-wt-heading" class="text-xs font-semibold m-0">Managed Git Worktrees</h3>
@@ -926,8 +951,8 @@
         </div>
       </div>
       <div class="dialog-alert" role="alert" hidden></div>
-      <div id="sb-roster" class="cluster-sm" role="group" aria-label="Swarm roster and filters"></div>
-      <ul id="sb-messages" class="list-reset code-preview scroll-box-lg" aria-label="Swarm board message feed" tabindex="0"></ul>
+      <div id="sb-roster" class="sb-roster-bar" role="group" aria-label="Swarm roster and filters"></div>
+      <ul id="sb-messages" class="list-reset code-preview sb-messages-feed" aria-label="Swarm board message feed" tabindex="0"></ul>
     </div>
   </dialog>
 

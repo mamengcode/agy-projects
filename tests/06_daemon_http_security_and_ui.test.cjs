@@ -1007,6 +1007,34 @@ console.log(JSON.stringify({ ok: true, conversationId: convId, cwd: process.cwd(
       encoding: "utf8"
     });
     assert.equal(syntaxCheck.status, 0, `ui.js ES module check failed: ${syntaxCheck.stderr || syntaxCheck.stdout}`);
+
+    // 5. Phase 2 UI redesign regression guards (CSP zero .style, cascade invariants, progressive disclosure)
+    assert.equal(/\.style\./.test(uiJs), false, "ui.js must have zero el.style.* inline mutations (style-src-attr 'none')");
+    assert.equal(/\bcssText\b|setAttribute\(\s*["']style["']/.test(uiJs), false, "ui.js must not write inline style attributes");
+    assert.ok(uiCss.includes('[data-toast-slot="0"]'), "ui.css missing [data-toast-slot] CSP-safe toast offsets");
+    assert.ok(uiCss.includes(".btn-quiet-danger"), "ui.css missing .btn-quiet-danger class");
+    assert.ok(uiCss.includes(".sb-roster-bar"), "ui.css missing .sb-roster-bar class");
+    assert.ok(uiCss.includes("@container topbar"), "ui.css missing @container topbar collapse rule");
+    assert.match(uiHtml, /class="topbar-secondary-inline"/, "topbar-secondary-inline must not carry .cluster-sm utility override");
+    assert.equal(/<fieldset\b[^>]*\bp-0\b/.test(uiHtml), false, "Settings <fieldset> must not carry .p-0 utility override");
+    const settingsFormStart = uiHtml.indexOf('id="form-settings"');
+    const settingsPanelEnd = uiHtml.indexOf("<!-- MODAL: New Project -->");
+    assert.ok(settingsFormStart > 0 && settingsPanelEnd > settingsFormStart);
+    const settingsHtml = uiHtml.slice(settingsFormStart, settingsPanelEnd);
+    const settingsDetailsMatches = [...settingsHtml.matchAll(/<details\b([^>]*)class="card settings-section"([^>]*)>/g)];
+    assert.equal(settingsDetailsMatches.length, 6, "Settings must have 6 collapsible <details class=\"card settings-section\"> sections");
+    assert.ok(/\bopen\b/.test(settingsDetailsMatches[0][0]), "Settings Section 1 must open by default");
+    for (let i = 1; i < settingsDetailsMatches.length; i++) {
+      assert.equal(/\bopen\b/.test(settingsDetailsMatches[i][0]), false, `Settings Section ${i + 1} must start collapsed`);
+    }
+    assert.ok(uiHtml.includes('id="sb-roster" class="sb-roster-bar"'), "Swarm Board roster must use .sb-roster-bar");
+    assert.ok(uiHtml.includes('id="td-meta" class="muted mono pre-wrap"'), "#td-meta must include .pre-wrap");
+    assert.ok(
+      uiCss.indexOf(".context-card-sub {") > 0 &&
+        uiCss.indexOf("@container panel (max-width: 26rem)") > uiCss.indexOf(".context-card-sub {"),
+      "Narrow 3-column .context-grid container query must appear after base .context-card rules"
+    );
+    assert.ok(uiHtml.includes('id="acct-mem-heading"') && uiHtml.includes('aria-labelledby="acct-mem-heading"'), "ACCOUNT_MEMORY summary must avoid nested <label> swallowing clicks");
   });
 
   await t.test("Cross-site iframe SameSite=Lax gateway 401 asset recovery, native no-op, error UX, and safe reload", async () => {
@@ -1743,7 +1771,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
     }
   });
 
-  await t.test("Repo bind hardening: non-blocking slow git + timeout, HTTP 400 validation, SSE 4-client cap & cleanup, aborted body safety, and UI bindings", async () => {
+  await t.test("Repo bind hardening: non-blocking slow git + timeout, HTTP 400 validation, SSE 8-client cap & cleanup, aborted body safety, and UI bindings", async () => {
     const envBind = createTestEnv("agy-t06-repobind-");
     const slowBinDir = path.join(envBind.tmpRoot, "slow-git-bin");
     fs.mkdirSync(slowBinDir, { recursive: true });
@@ -1892,9 +1920,9 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
         `Slow git should be terminated by timeout instead of running full 2s+ (took ${bindElapsedMs}ms)`
       );
 
-      // 3. SSE client cap (max 4): opening 6 streams evicts oldest 2 with event: evicted + retry: 30000
+      // 3. SSE client cap (max 8): opening 10 streams evicts oldest 2 with event: evicted + retry: 30000
       const streams = [];
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 10; i++) {
         streams.push(await openSseStream(`/api/events?workspacePath=${encodeURIComponent(wsSlow)}`));
       }
       // Wait briefly for eviction frames + EOF to propagate to client sockets
@@ -1905,17 +1933,17 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
         assert.ok(streams[idx].evictedFrames[0].includes("retry: 30000"), `Evicted stream #${idx} must include retry: 30000`);
         assert.ok(streams[idx].evictedFrames[0].includes('"retryAfterMs":30000'), `Evicted stream #${idx} payload must include retryAfterMs`);
       }
-      for (let i = 2; i < 6; i++) {
+      for (let i = 2; i < 10; i++) {
         assert.equal(streams[i].ended, false, `Active SSE stream #${i} should stay open`);
         assert.equal(streams[i].evictedFrames.length, 0);
       }
 
       const diagCapped = await dSlow.request("GET", `/api/diagnostics?workspacePath=${encodeURIComponent(wsSlow)}`, auth);
       assert.equal(diagCapped.status, 200);
-      assert.equal(diagCapped.json.sse.maxClients, 4);
-      assert.equal(diagCapped.json.sse.activeClients, 4);
+      assert.equal(diagCapped.json.sse.maxClients, 8);
+      assert.equal(diagCapped.json.sse.activeClients, 8);
 
-      // Re-bind with explicit branch while 4 SSE streams are open -> completes fast and broadcasts to active streams
+      // Re-bind with explicit branch while 8 SSE streams are open -> completes fast and broadcasts to active streams
       const secondRepo = envBind.makeGitRepo("second-sse-repo");
       const bindUnderSse = await dSlow.request("POST", "/api/repos/bind", auth, {
         workspacePath: wsSlow,
@@ -1930,7 +1958,7 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
       while (Date.now() < waitBroadcastDeadline && streams.slice(2).some((s) => s.frames.length < 2)) {
         await new Promise((r) => setTimeout(r, 25));
       }
-      for (let i = 2; i < 6; i++) {
+      for (let i = 2; i < 10; i++) {
         assert.ok(streams[i].frames.length >= 2, `Active SSE stream #${i} should receive broadcast snapshot`);
         assert.ok(streams[i].frames[streams[i].frames.length - 1].includes("second-sse-repo"));
       }
