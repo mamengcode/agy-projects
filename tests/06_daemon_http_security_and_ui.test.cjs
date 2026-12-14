@@ -1742,4 +1742,260 @@ console.log(JSON.stringify({ ok: true, conversationId: "conv-agentapi-fallback-1
       await envSvc.cleanup();
     }
   });
+
+  await t.test("Repo bind hardening: non-blocking slow git + timeout, HTTP 400 validation, SSE 4-client cap & cleanup, aborted body safety, and UI bindings", async () => {
+    const envBind = createTestEnv("agy-t06-repobind-");
+    const slowBinDir = path.join(envBind.tmpRoot, "slow-git-bin");
+    fs.mkdirSync(slowBinDir, { recursive: true });
+    const slowGitBin = path.join(slowBinDir, "git");
+    fs.writeFileSync(
+      slowGitBin,
+      "#!/bin/sh\nsleep 2\nexit 0\n",
+      { mode: 0o755 }
+    );
+
+    // Create git repo using real git BEFORE spawning daemon with slow git shim
+    const wsSlow = envBind.makeWorkspace("ws-slow-bind");
+    const slowRepo = envBind.makeGitRepo("slow-git-repo");
+    const plainNonGitDir = envBind.makeWorkspace("plain-non-git");
+    const regularFile = path.join(wsSlow, "regular.txt");
+    fs.writeFileSync(regularFile, "not a directory\n", "utf8");
+
+    const dSlow = await envBind.startDaemon({
+      PATH: `${slowBinDir}${path.delimiter}${process.env.PATH || ""}`,
+      AGY_GIT_TIMEOUT_MS: "650",
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: "tok-repobind"
+    });
+
+    const openStreams = [];
+    const openSseStream = (streamPath) =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: dSlow.port,
+            path: streamPath,
+            method: "GET",
+            headers: { "X-Sidecar-Token": dSlow.token }
+          },
+          (res) => {
+            if (res.statusCode !== 200) {
+              reject(new Error(`SSE status ${res.statusCode}`));
+              return;
+            }
+            const handle = {
+              req,
+              res,
+              frames: [],
+              evictedFrames: [],
+              ended: false,
+              closed: false,
+              buf: ""
+            };
+            openStreams.push(handle);
+            let resolved = false;
+            res.setEncoding("utf8");
+            res.on("data", (chunk) => {
+              handle.buf += chunk;
+              let idx;
+              while ((idx = handle.buf.indexOf("\n\n")) !== -1) {
+                const rawFrame = handle.buf.slice(0, idx);
+                handle.buf = handle.buf.slice(idx + 2);
+                if (rawFrame.includes("event: snapshot")) {
+                  handle.frames.push(rawFrame);
+                  if (!resolved) {
+                    resolved = true;
+                    resolve(handle);
+                  }
+                } else if (rawFrame.includes("event: evicted")) {
+                  handle.evictedFrames.push(rawFrame);
+                }
+              }
+            });
+            res.on("end", () => { handle.ended = true; });
+            res.on("close", () => { handle.closed = true; });
+          }
+        );
+        req.on("error", (err) => {
+          if (!openStreams.some((h) => h.req === req)) reject(err);
+        });
+        req.end();
+      });
+
+    try {
+      const auth = { "X-Sidecar-Token": dSlow.token };
+      const mainAuth = { "X-Sidecar-Token": daemon.token };
+      const rCreate = await dSlow.request("POST", "/api/projects/create", auth, {
+        name: "Slow Bind Proj",
+        workspacePath: wsSlow,
+        autoStartCoordinator: false
+      });
+      assert.equal(rCreate.status, 200);
+
+      // 1. HTTP 400 validation errors on POST /api/repos/bind
+      for (const [label, payload, re] of [
+        ["empty string", { workspacePath: wsSlow, localPath: "" }, /localPath is required/i],
+        ["missing localPath", { workspacePath: wsSlow }, /localPath is required/i],
+        ["relative path", { workspacePath: wsSlow, localPath: "./relative-repo" }, /absolute local path/i],
+        ["HTTPS GitHub URL", { workspacePath: wsSlow, localPath: "https://github.com/org/repo.git" }, /not a remote URL/i],
+        ["SSH GitHub URL", { workspacePath: wsSlow, localPath: "git@github.com:org/repo.git" }, /not a remote URL/i],
+        ["regular file", { workspacePath: wsSlow, localPath: regularFile }, /must be a directory/i]
+      ]) {
+        const bad = await dSlow.request("POST", "/api/repos/bind", auth, payload);
+        assert.equal(bad.status, 400, `${label}: expected 400, got ${bad.status} (${bad.body})`);
+        assert.match(bad.json?.error || "", re, `${label}: unexpected error "${bad.json?.error}"`);
+      }
+
+      // Non-git dir: returns HTTP 400 with real git (main daemon), and HTTP 504 when git rev-parse times out (dSlow)
+      const wsRealCheck = env.makeWorkspace("ws-nongit-check");
+      db.createProject({ name: "NonGit Check", workspacePath: wsRealCheck });
+      const badNonGit400 = await daemon.request("POST", "/api/repos/bind", mainAuth, {
+        workspacePath: wsRealCheck,
+        localPath: plainNonGitDir
+      });
+      assert.equal(badNonGit400.status, 400, `Expected 400 for non-git dir on real git, got ${badNonGit400.status}: ${badNonGit400.body}`);
+      assert.match(badNonGit400.json?.error || "", /Not a Git repository/i);
+
+      const badNonGit504 = await dSlow.request("POST", "/api/repos/bind", auth, {
+        workspacePath: wsSlow,
+        localPath: plainNonGitDir
+      });
+      assert.equal(badNonGit504.status, 504, `Expected 504 when git rev-parse times out, got ${badNonGit504.status}: ${badNonGit504.body}`);
+      assert.match(badNonGit504.json?.error || "", /Timed out inspecting Git repository/i);
+
+      // 2. Non-blocking POST /api/repos/bind under slow/hung git: GET /health stays fast (< 500ms) while bind waits, and git times out cleanly
+      const bindStartMs = Date.now();
+      const bindPromise = dSlow.request("POST", "/api/repos/bind", auth, {
+        workspacePath: wsSlow,
+        localPath: `${slowRepo}/`
+      });
+
+      await new Promise((r) => setTimeout(r, 100));
+      const healthStartMs = Date.now();
+      const healthDuringBind = await dSlow.request("GET", "/health");
+      const healthElapsedMs = Date.now() - healthStartMs;
+      assert.equal(healthDuringBind.status, 200);
+      assert.equal(healthDuringBind.json.ok, true);
+      assert.ok(
+        healthElapsedMs < 500,
+        `GET /health must stay non-blocking during slow git bind (took ${healthElapsedMs}ms)`
+      );
+
+      const bindRes = await bindPromise;
+      const bindElapsedMs = Date.now() - bindStartMs;
+      assert.equal(bindRes.status, 200, `Expected 200 after git timeout fallback, got ${bindRes.status}: ${bindRes.body}`);
+      assert.equal(bindRes.json.repository.local_path, fs.realpathSync(slowRepo));
+      assert.equal(bindRes.json.repository.default_branch, "main");
+      assert.equal(bindRes.json.repository.remote_url, null);
+      assert.ok(
+        bindElapsedMs < 1900,
+        `Slow git should be terminated by timeout instead of running full 2s+ (took ${bindElapsedMs}ms)`
+      );
+
+      // 3. SSE client cap (max 4): opening 6 streams evicts oldest 2 with event: evicted + retry: 30000
+      const streams = [];
+      for (let i = 0; i < 6; i++) {
+        streams.push(await openSseStream(`/api/events?workspacePath=${encodeURIComponent(wsSlow)}`));
+      }
+      // Wait briefly for eviction frames + EOF to propagate to client sockets
+      await new Promise((r) => setTimeout(r, 80));
+      for (const idx of [0, 1]) {
+        assert.equal(streams[idx].ended || streams[idx].closed, true, `Oldest SSE stream #${idx} must be evicted`);
+        assert.equal(streams[idx].evictedFrames.length, 1, `Evicted stream #${idx} must receive event: evicted frame`);
+        assert.ok(streams[idx].evictedFrames[0].includes("retry: 30000"), `Evicted stream #${idx} must include retry: 30000`);
+        assert.ok(streams[idx].evictedFrames[0].includes('"retryAfterMs":30000'), `Evicted stream #${idx} payload must include retryAfterMs`);
+      }
+      for (let i = 2; i < 6; i++) {
+        assert.equal(streams[i].ended, false, `Active SSE stream #${i} should stay open`);
+        assert.equal(streams[i].evictedFrames.length, 0);
+      }
+
+      const diagCapped = await dSlow.request("GET", `/api/diagnostics?workspacePath=${encodeURIComponent(wsSlow)}`, auth);
+      assert.equal(diagCapped.status, 200);
+      assert.equal(diagCapped.json.sse.maxClients, 4);
+      assert.equal(diagCapped.json.sse.activeClients, 4);
+
+      // Re-bind with explicit branch while 4 SSE streams are open -> completes fast and broadcasts to active streams
+      const secondRepo = envBind.makeGitRepo("second-sse-repo");
+      const bindUnderSse = await dSlow.request("POST", "/api/repos/bind", auth, {
+        workspacePath: wsSlow,
+        localPath: secondRepo,
+        defaultBranch: "develop"
+      });
+      assert.equal(bindUnderSse.status, 200);
+      assert.equal(bindUnderSse.json.repository.default_branch, "develop");
+
+      // Wait briefly for deferred setImmediate broadcastSnapshot to reach active SSE streams
+      const waitBroadcastDeadline = Date.now() + 1000;
+      while (Date.now() < waitBroadcastDeadline && streams.slice(2).some((s) => s.frames.length < 2)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      for (let i = 2; i < 6; i++) {
+        assert.ok(streams[i].frames.length >= 2, `Active SSE stream #${i} should receive broadcast snapshot`);
+        assert.ok(streams[i].frames[streams[i].frames.length - 1].includes("second-sse-repo"));
+      }
+
+      // Closing/destroying active SSE streams removes them from daemon sseClients
+      for (const s of streams) {
+        try { s.req.destroy(); } catch {}
+        try { s.res.destroy(); } catch {}
+      }
+      let activeAfterClose = -1;
+      const closeDeadline = Date.now() + 1000;
+      while (Date.now() < closeDeadline) {
+        const dAfter = await dSlow.request("GET", `/api/diagnostics?workspacePath=${encodeURIComponent(wsSlow)}`, auth);
+        activeAfterClose = dAfter.json?.sse?.activeClients ?? -1;
+        if (activeAfterClose === 0) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(activeAfterClose, 0, "Closed SSE streams must be removed from sseClients");
+
+      // 4. Aborted request body cleanup (readRequestBody rejects cleanly without hanging or crashing daemon)
+      await new Promise((resolve) => {
+        const abortReq = http.request({
+          hostname: "127.0.0.1",
+          port: dSlow.port,
+          path: "/api/repos/bind",
+          method: "POST",
+          headers: {
+            ...auth,
+            "Content-Type": "application/json",
+            "Content-Length": "512"
+          }
+        });
+        abortReq.on("error", () => resolve());
+        abortReq.write('{"localPath": "/tmp/partial');
+        setTimeout(() => {
+          abortReq.destroy();
+          resolve();
+        }, 30);
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const healthAfterAbort = await dSlow.request("GET", "/health");
+      assert.equal(healthAfterAbort.status, 200);
+      assert.equal(healthAfterAbort.json.ok, true);
+
+      // 5. Static UI checks for bind-repo modal & SSE eviction backoff
+      const uiDir = path.join(envBind.REPO_ROOT, "sidecars", "project_hub");
+      const uiJs = fs.readFileSync(path.join(uiDir, "ui.js"), "utf8");
+      const uiHtml = fs.readFileSync(path.join(uiDir, "ui.html"), "utf8");
+      const formIdx = uiJs.indexOf('registerFormHandler("form-bind-repo"');
+      assert.ok(formIdx >= 0);
+      const formEndIdx = uiJs.indexOf("\n});", formIdx);
+      const formSnippet = uiJs.slice(formIdx, formEndIdx > formIdx ? formEndIdx + 4 : formIdx + 1200);
+      assert.ok(formSnippet.includes("workspacePath: state.workspacePath"), "form-bind-repo must pass state.workspacePath");
+      assert.ok(formSnippet.includes("await refreshState();"), "form-bind-repo must call full refreshState()");
+      assert.ok(uiHtml.includes('id="br-path-hint"'), "ui.html should clarify local clone path vs GitHub URL");
+      assert.ok(uiJs.includes('const SSE_EVICTED_BACKOFF_MS = 30000;'), "ui.js must define >=30s backoff on SSE eviction");
+      assert.ok(uiJs.includes('const SSE_STABLE_LIFETIME_MS = 10000;'), "ui.js must require stable SSE lifetime before resetting backoff");
+      assert.ok(uiJs.includes('eventType === "evicted"'), "ui.js must handle evicted SSE frames");
+    } finally {
+      for (const s of openStreams) {
+        try { s.req.destroy(); } catch {}
+        try { s.res.destroy(); } catch {}
+      }
+      await dSlow.stop();
+      await envBind.cleanup();
+    }
+  });
 });

@@ -639,7 +639,8 @@
       <div class="dialog-alert" role="alert" hidden></div>
       <div class="field">
         <label for="br-path">Local Repository Path <span aria-hidden="true">*</span></label>
-        <input type="text" id="br-path" name="localPath" required aria-invalid="false" autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/Users/username/code/service-repo">
+        <input type="text" id="br-path" name="localPath" required aria-invalid="false" aria-describedby="br-path-hint" autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/Users/username/code/service-repo (local clone, not GitHub URL)">
+        <div id="br-path-hint" class="muted text-xs mt-xs">Local directory path of an existing Git clone on this machine (e.g. <code>~/code/my-repo</code>). Do not paste a remote GitHub URL.</div>
       </div>
       <div class="field">
         <label for="br-name">Display Name (optional)</label>

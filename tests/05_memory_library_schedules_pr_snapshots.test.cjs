@@ -1117,4 +1117,188 @@ console.log(JSON.stringify({ ok: true }));
       await daemon.stop();
     }
   });
+
+  await t.test("bindRepository & bindRepositoryAsync input validation, ~/ expansion, trailing slash, rule-file cap, and missing-dir PR sync skip", async () => {
+    const wsBind = env.makeWorkspace("bind-validation-ws");
+    db.createProject({ name: "Bind Validation Proj", workspacePath: wsBind });
+
+    const assertBad400 = (fn, pattern, label) => {
+      assert.throws(
+        fn,
+        (err) => {
+          assert.equal(err instanceof Error, true, `${label}: expected Error`);
+          assert.equal(err instanceof TypeError, false, `${label}: must not throw raw TypeError`);
+          assert.equal(err.statusCode, 400, `${label}: expected statusCode 400, got ${err.statusCode}`);
+          assert.match(err.message, pattern, `${label}: unexpected message "${err.message}"`);
+          return true;
+        },
+        label
+      );
+    };
+
+    const assertAsyncBad400 = async (fn, pattern, label) => {
+      await assert.rejects(
+        fn,
+        (err) => {
+          assert.equal(err instanceof Error, true, `${label}: expected Error`);
+          assert.equal(err instanceof TypeError, false, `${label}: must not throw raw TypeError`);
+          assert.equal(err.statusCode, 400, `${label}: expected statusCode 400, got ${err.statusCode}`);
+          assert.match(err.message, pattern, `${label}: unexpected message "${err.message}"`);
+          return true;
+        },
+        label
+      );
+    };
+
+    // 1. Empty string / whitespace / missing localPath
+    assertBad400(() => db.bindRepository(wsBind, { localPath: "" }), /localPath is required/i, "sync empty string");
+    assertBad400(() => db.bindRepository(wsBind, { localPath: "   " }), /localPath is required/i, "sync whitespace");
+    assertBad400(() => db.bindRepository(wsBind, {}), /localPath is required/i, "sync missing localPath");
+    assertBad400(() => db.bindRepository(wsBind), /localPath is required/i, "sync undefined payload");
+    await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, { localPath: "" }), /localPath is required/i, "async empty string");
+    await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, {}), /localPath is required/i, "async missing localPath");
+
+    // 2. Remote Git URLs (HTTPS, SSH SCP-style, ssh://, git://)
+    for (const remoteUrl of [
+      "https://github.com/org/repo.git",
+      "http://github.com/org/repo",
+      "git@github.com:org/repo.git",
+      "ssh://git@github.com/org/repo.git",
+      "git://github.com/org/repo.git"
+    ]) {
+      assertBad400(() => db.bindRepository(wsBind, { localPath: remoteUrl }), /local Git repository.*not a remote URL/i, `sync URL ${remoteUrl}`);
+      await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, { localPath: remoteUrl }), /local Git repository.*not a remote URL/i, `async URL ${remoteUrl}`);
+    }
+
+    // 3. Relative paths (must reject with 400 instead of resolving against process.cwd())
+    for (const relPath of ["./my-repo", "relative/repo", "repo"]) {
+      assertBad400(() => db.bindRepository(wsBind, { localPath: relPath }), /absolute local path/i, `sync relative ${relPath}`);
+      await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, { localPath: relPath }), /absolute local path/i, `async relative ${relPath}`);
+    }
+
+    // 4. Regular file (not a directory) and nonexistent path
+    const regularFile = path.join(wsBind, "not-a-dir.txt");
+    fs.writeFileSync(regularFile, "hello\n", "utf8");
+    assertBad400(() => db.bindRepository(wsBind, { localPath: regularFile }), /must be a directory/i, "sync regular file");
+    await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, { localPath: regularFile }), /must be a directory/i, "async regular file");
+    assertBad400(() => db.bindRepository(wsBind, { localPath: path.join(wsBind, "does-not-exist") }), /not found/i, "sync nonexistent");
+
+    // 5. Non-git directory -> 400; rev-parse timeout -> 504; git ENOENT -> 500
+    const plainDir = env.makeWorkspace("plain-non-git-dir");
+    assertBad400(() => db.bindRepository(wsBind, { localPath: plainDir }), /Not a Git repository/i, "sync non-git dir");
+    await assertAsyncBad400(() => db.bindRepositoryAsync(wsBind, { localPath: plainDir }), /Not a Git repository/i, "async non-git dir");
+    await assert.rejects(
+      () =>
+        db.bindRepositoryAsync(
+          wsBind,
+          { localPath: plainDir },
+          {
+            gitRunner: async () => {
+              const err = new Error("rev-parse timed out");
+              err.killed = true;
+              err.code = "ETIMEDOUT";
+              throw err;
+            }
+          }
+        ),
+      (err) => err.statusCode === 504 && /Timed out inspecting Git repository/i.test(err.message)
+    );
+    await assert.rejects(
+      () =>
+        db.bindRepositoryAsync(
+          wsBind,
+          { localPath: plainDir },
+          {
+            gitRunner: async () => {
+              const err = new Error("spawn git ENOENT");
+              err.code = "ENOENT";
+              throw err;
+            }
+          }
+        ),
+      (err) => err.statusCode === 500 && /git executable not found/i.test(err.message)
+    );
+
+    // 6. Trailing slash + large rule file (> 256 KB) capped cleanly + canonical realpath + nested subdir + symlink
+    const validRepo = env.makeGitRepo("trailing-slash-repo");
+    const realValidRepo = fs.realpathSync(validRepo);
+    execFileSync("git", ["-C", validRepo, "remote", "add", "origin", "git@github.com:org/trailing-slash-repo.git"]);
+    execFileSync("git", ["-C", validRepo, "checkout", "-q", "-b", "release"]);
+    fs.writeFileSync(path.join(validRepo, "CLAUDE.md"), "A".repeat(300 * 1024), "utf8");
+    const boundTrailing = await db.bindRepositoryAsync(wsBind, { localPath: `${validRepo}${path.sep}` });
+    assert.equal(boundTrailing.local_path, realValidRepo);
+    assert.equal(boundTrailing.name, "trailing-slash-repo");
+    assert.equal(boundTrailing.remote_url, "git@github.com:org/trailing-slash-repo.git");
+    assert.equal(boundTrailing.default_branch, "release");
+    assert.ok(boundTrailing.claude_md_etag && boundTrailing.claude_md_etag.length === 16);
+    assert.deepEqual(boundTrailing.detectedRuleFiles, ["CLAUDE.md"]);
+
+    // Nested subdir and symlink resolve to exact same canonical toplevel repo_id and root CLAUDE.md
+    const nestedDir = path.join(validRepo, "packages", "subapp");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    const boundNested = await db.bindRepositoryAsync(wsBind, { localPath: nestedDir });
+    assert.equal(boundNested.repo_id, boundTrailing.repo_id);
+    assert.equal(boundNested.local_path, realValidRepo);
+    assert.deepEqual(boundNested.detectedRuleFiles, ["CLAUDE.md"]);
+
+    const symlinkPath = path.join(env.tmpRoot, "repo-symlink");
+    fs.symlinkSync(validRepo, symlinkPath);
+    const boundSymlink = db.bindRepository(wsBind, { localPath: symlinkPath });
+    assert.equal(boundSymlink.repo_id, boundTrailing.repo_id);
+    assert.equal(boundSymlink.local_path, realValidRepo);
+
+    // Verify etag only hashes up to 256 KB cap (mutating byte past 256 KB keeps etag identical)
+    fs.writeFileSync(path.join(validRepo, "CLAUDE.md"), "A".repeat(260 * 1024) + "ZZZZ", "utf8");
+    const etagAfterTailEdit = db.computeRepoRulesEtag(validRepo);
+    assert.equal(etagAfterTailEdit, boundTrailing.claude_md_etag, "Bytes beyond 256 KB cap should not alter rules etag");
+
+    // 7. Leading ~/ expansion
+    const tildeRepo = env.makeGitRepo("tilde-home-repo");
+    const relUnderTmp = path.relative(env.tmpRoot, tildeRepo);
+    const prevHome = process.env.HOME;
+    process.env.HOME = env.tmpRoot;
+    try {
+      const boundTilde = await db.bindRepositoryAsync(wsBind, { localPath: `~/${relUnderTmp}` });
+      assert.equal(boundTilde.local_path, fs.realpathSync(tildeRepo));
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+
+    // 8. Re-bind under git timeout preserves existing remote_url & default_branch (unless branch explicitly supplied)
+    let gitCalls = 0;
+    const timeoutRunner = async () => {
+      gitCalls++;
+      const err = new Error("git timed out");
+      err.killed = true;
+      err.code = "ETIMEDOUT";
+      throw err;
+    };
+    const boundTimedOut = await db.bindRepositoryAsync(wsBind, { localPath: validRepo }, { gitRunner: timeoutRunner });
+    assert.equal(gitCalls, 1, "Timeout on remote get-url should skip symbolic-ref call");
+    assert.equal(boundTimedOut.remote_url, "git@github.com:org/trailing-slash-repo.git", "Timeout must not wipe stored remote_url");
+    assert.equal(boundTimedOut.default_branch, "release", "Timeout must not overwrite stored default_branch when omitted");
+
+    const boundTimedOutExplicitBranch = await db.bindRepositoryAsync(
+      wsBind,
+      { localPath: validRepo, defaultBranch: "hotfix" },
+      { gitRunner: timeoutRunner }
+    );
+    assert.equal(boundTimedOutExplicitBranch.remote_url, "git@github.com:org/trailing-slash-repo.git");
+    assert.equal(boundTimedOutExplicitBranch.default_branch, "hotfix", "Explicit defaultBranch should still update on timeout");
+
+    // 9. syncPullRequestsAsync skips ghRunner when repo.local_path no longer exists
+    const tempRepo = env.makeGitRepo("ephemeral-pr-repo");
+    const boundTemp = db.bindRepository(wsBind, { localPath: tempRepo, name: "ephemeral-pr-repo" });
+    fs.rmSync(tempRepo, { recursive: true, force: true });
+    let ghInvoked = 0;
+    await db.syncPullRequestsAsync(wsBind, {
+      repoId: boundTemp.repo_id,
+      ghRunner: async () => {
+        ghInvoked++;
+        return "[]";
+      }
+    });
+    assert.equal(ghInvoked, 0, "syncPullRequestsAsync must skip gh when repo.local_path does not exist");
+  });
 });

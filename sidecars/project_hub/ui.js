@@ -5258,10 +5258,17 @@ registerFormHandler("form-topic", async () => {
   await refreshState();
 });
 
+let lastBindRepoDefaultWs = "";
+
 function openBindRepoDialog() {
   const pathInp = document.getElementById("br-path");
-  if (pathInp && !pathInp.value.trim()) {
-    pathInp.value = state.workspacePath || detectedWorkspacePath || "";
+  const currentWs = state.workspacePath || detectedWorkspacePath || "";
+  if (pathInp) {
+    const curVal = pathInp.value.trim();
+    if (!curVal || (lastBindRepoDefaultWs && curVal === lastBindRepoDefaultWs)) {
+      pathInp.value = currentWs;
+    }
+    lastBindRepoDefaultWs = currentWs;
   }
   openDialog("dlg-bind-repo");
 }
@@ -5273,11 +5280,14 @@ registerFormHandler("form-bind-repo", async () => {
   const name = document.getElementById("br-name").value.trim();
   const defaultBranch = document.getElementById("br-branch").value.trim();
   await api("/api/repos/bind", {
+    ...(state.workspacePath ? { workspacePath: state.workspacePath } : {}),
     localPath,
     ...(name ? { name } : {}),
     ...(defaultBranch ? { defaultBranch } : {})
   });
   closeDialog("dlg-bind-repo");
+  document.getElementById("br-path").value = "";
+  lastBindRepoDefaultWs = "";
   document.getElementById("br-name").value = "";
   document.getElementById("br-branch").value = "";
   showToast("Repository bound");
@@ -5567,8 +5577,11 @@ function checkUiAssetHotReload(nextMtime) {
 }
 
 const pinnedUrlWs = (new URLSearchParams(window.location.search).get("workspacePath") || "").trim() || null;
+const SSE_STABLE_LIFETIME_MS = 10000;
+const SSE_EVICTED_BACKOFF_MS = 30000;
 let sseAbortController = null;
 let sseConnected = false;
+let sseConnectedAt = 0;
 let sseReconnectTimer = null;
 let sseReconnectDelayMs = 1000;
 let sseTargetWorkspacePath = pinnedUrlWs;
@@ -5587,6 +5600,7 @@ function closeStateSse() {
     sseAbortController = null;
   }
   sseConnected = false;
+  sseConnectedAt = 0;
 }
 
 function applySnapshotData(data) {
@@ -5607,14 +5621,32 @@ function applySnapshotData(data) {
   renderAll();
 }
 
-function dispatchSseFrame(eventName, dataLines) {
-  if (!dataLines || dataLines.length === 0) return;
+function dispatchSseFrame(eventName, dataLines, onEvicted) {
   const eventType = eventName || "message";
-  const payload = dataLines.join("\n");
+  const payload = Array.isArray(dataLines) ? dataLines.join("\n") : "";
+  if (eventType === "evicted") {
+    let retryAfterMs = SSE_EVICTED_BACKOFF_MS;
+    if (payload) {
+      try {
+        const parsed = JSON.parse(payload);
+        const rawRetry = Number(parsed && parsed.retryAfterMs);
+        if (Number.isFinite(rawRetry) && rawRetry > retryAfterMs) {
+          retryAfterMs = rawRetry;
+        }
+      } catch {}
+    }
+    if (typeof onEvicted === "function") {
+      onEvicted(retryAfterMs);
+    }
+    return;
+  }
+  if (!dataLines || dataLines.length === 0) return;
   if (eventType === "snapshot") {
     sseConnected = true;
-    sseReconnectDelayMs = 1000;
     lastSseEventAt = Date.now();
+    if (sseConnectedAt > 0 && lastSseEventAt - sseConnectedAt >= SSE_STABLE_LIFETIME_MS) {
+      sseReconnectDelayMs = 1000;
+    }
     try {
       const snap = JSON.parse(payload);
       applySnapshotData(snap);
@@ -5622,14 +5654,26 @@ function dispatchSseFrame(eventName, dataLines) {
   }
 }
 
-function scheduleSseReconnect(gen, controller) {
+function scheduleSseReconnect(gen, controller, opts) {
   if (gen !== sseGeneration) return;
   sseConnected = false;
+  const livedMs = sseConnectedAt > 0 ? Date.now() - sseConnectedAt : 0;
+  sseConnectedAt = 0;
   if (sseAbortController === controller) {
     sseAbortController = null;
   }
-  const delay = sseReconnectDelayMs;
-  sseReconnectDelayMs = Math.min(sseReconnectDelayMs * 2, 15000);
+  const minDelayMs = opts && Number(opts.minDelayMs) > 0 ? Number(opts.minDelayMs) : 0;
+  let delay;
+  if (minDelayMs > 0) {
+    delay = Math.max(sseReconnectDelayMs, minDelayMs);
+    sseReconnectDelayMs = Math.min(Math.max(sseReconnectDelayMs * 2, minDelayMs), 60000);
+  } else {
+    if (livedMs >= SSE_STABLE_LIFETIME_MS) {
+      sseReconnectDelayMs = 1000;
+    }
+    delay = sseReconnectDelayMs;
+    sseReconnectDelayMs = Math.min(sseReconnectDelayMs * 2, 15000);
+  }
   sseReconnectTimer = setTimeout(() => {
     sseReconnectTimer = null;
     if (gen !== sseGeneration) return;
@@ -5668,24 +5712,31 @@ async function openStateSseStream(url, controller, gen, authRetried) {
     }
 
     sseConnected = true;
-    sseReconnectDelayMs = 1000;
-    lastSseEventAt = Date.now();
+    sseConnectedAt = Date.now();
+    lastSseEventAt = sseConnectedAt;
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
     let eventName = "";
     let dataLines = [];
+    let serverRetryMs = 0;
+    let evictedRetryMs = 0;
 
     const processLine = (line) => {
       if (line === "") {
-        dispatchSseFrame(eventName, dataLines);
+        dispatchSseFrame(eventName, dataLines, (retryAfterMs) => {
+          evictedRetryMs = Math.max(evictedRetryMs, SSE_EVICTED_BACKOFF_MS, retryAfterMs || 0, serverRetryMs || 0);
+        });
         eventName = "";
         dataLines = [];
         return;
       }
       if (line.startsWith(":")) {
         lastSseEventAt = Date.now();
+        if (sseConnectedAt > 0 && lastSseEventAt - sseConnectedAt >= SSE_STABLE_LIFETIME_MS) {
+          sseReconnectDelayMs = 1000;
+        }
         return;
       }
       const colonIdx = line.indexOf(":");
@@ -5696,6 +5747,11 @@ async function openStateSseStream(url, controller, gen, authRetried) {
         eventName = val;
       } else if (field === "data") {
         dataLines.push(val);
+      } else if (field === "retry") {
+        const parsedRetry = Number.parseInt(val, 10);
+        if (Number.isFinite(parsedRetry) && parsedRetry >= 1000) {
+          serverRetryMs = parsedRetry;
+        }
       }
     };
 
@@ -5730,7 +5786,7 @@ async function openStateSseStream(url, controller, gen, authRetried) {
     }
 
     if (gen === sseGeneration && !controller.signal.aborted) {
-      scheduleSseReconnect(gen, controller);
+      scheduleSseReconnect(gen, controller, evictedRetryMs > 0 ? { minDelayMs: evictedRetryMs } : undefined);
     }
   } catch {
     if (gen === sseGeneration && !controller.signal.aborted) {

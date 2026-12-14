@@ -1970,6 +1970,112 @@ function createProject({ name, workspacePath, goal = "", instructions = "", coor
 
 // ---------- Repositories & Git Worktrees ----------
 
+const MAX_REPO_RULE_FILE_BYTES = 256 * 1024;
+const GIT_WORKTREE_TIMEOUT_MS = 15000;
+const REMOTE_GIT_URL_RE = /^(?:https?:\/\/|git@|ssh:\/\/|git:\/\/)/i;
+
+function getGitMetadataTimeoutMs(overrideMs) {
+  const raw = overrideMs !== undefined ? Number(overrideMs) : Number(process.env.AGY_GIT_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw >= 50 && raw <= 60000) return Math.floor(raw);
+  return 3000;
+}
+
+function gitExecEnv() {
+  return { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "" };
+}
+
+function createHttpError(message, statusCode = 400) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+function expandLeadingTilde(rawPath) {
+  if (rawPath === "~") return os.homedir();
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+function canonicalizeExistingDir(dirPath) {
+  try {
+    return fs.realpathSync(dirPath);
+  } catch {
+    return path.resolve(dirPath);
+  }
+}
+
+function normalizeAndValidateRepoPath(localPath) {
+  if (typeof localPath !== "string" || !localPath.trim()) {
+    throw createHttpError("localPath is required and must be a non-empty local directory path.", 400);
+  }
+  const trimmed = localPath.trim();
+  if (REMOTE_GIT_URL_RE.test(trimmed)) {
+    throw createHttpError(
+      "Expected a local Git repository directory path, not a remote URL. Clone the repository locally first and provide its local folder path.",
+      400
+    );
+  }
+  const expanded = expandLeadingTilde(trimmed);
+  if (!path.isAbsolute(expanded)) {
+    throw createHttpError(
+      `Repository path must be an absolute local path (or start with ~/): ${trimmed}`,
+      400
+    );
+  }
+  const absRepo = path.resolve(expanded);
+  let stat;
+  try {
+    stat = fs.statSync(absRepo);
+  } catch {
+    throw createHttpError(`Repository path not found: ${absRepo}`, 400);
+  }
+  if (!stat.isDirectory()) {
+    throw createHttpError(`Repository path must be a directory: ${absRepo}`, 400);
+  }
+  return canonicalizeExistingDir(absRepo);
+}
+
+function mapGitRevParseError(err, absRepo) {
+  if (isGitTimeoutError(err)) {
+    return createHttpError(`Timed out inspecting Git repository at ${absRepo}.`, 504);
+  }
+  if (err && err.code === "ENOENT") {
+    return createHttpError("git executable not found on PATH.", 500);
+  }
+  return createHttpError(
+    `Not a Git repository: ${absRepo}. Provide a local directory containing a Git repository.`,
+    400
+  );
+}
+
+function isGitTimeoutError(err) {
+  return Boolean(err && (err.killed || err.code === "ETIMEDOUT" || err.signal === "SIGTERM"));
+}
+
+function defaultGitRunnerAsync(args, { timeoutMs } = {}) {
+  const timeout = getGitMetadataTimeoutMs(timeoutMs);
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      "git",
+      args,
+      {
+        encoding: "utf8",
+        timeout,
+        env: gitExecEnv()
+      },
+      (err, stdout) => {
+        if (err) reject(err);
+        else resolve(String(stdout || ""));
+      }
+    );
+    try {
+      child.stdin?.end?.();
+    } catch {}
+  });
+}
+
 function detectRepoRuleFiles(repoDir) {
   const absRepo = path.resolve(String(repoDir || ""));
   if (!absRepo || !fs.existsSync(absRepo)) return [];
@@ -2007,14 +2113,28 @@ function detectRepoRuleFiles(repoDir) {
   return found;
 }
 
-function computeRepoRulesEtag(repoDir) {
-  const found = detectRepoRuleFiles(repoDir);
+function computeRepoRulesEtag(repoDir, precomputedRuleFiles = null) {
+  const found = Array.isArray(precomputedRuleFiles) ? precomputedRuleFiles : detectRepoRuleFiles(repoDir);
   if (found.length === 0) return null;
   const hash = crypto.createHash("sha256");
   let count = 0;
   for (const { relPath, absPath } of found) {
     try {
-      const content = fs.readFileSync(absPath, "utf8");
+      const st = fs.statSync(absPath);
+      if (!st.isFile()) continue;
+      let content;
+      if (st.size > MAX_REPO_RULE_FILE_BYTES) {
+        const fd = fs.openSync(absPath, "r");
+        try {
+          const buf = Buffer.allocUnsafe(MAX_REPO_RULE_FILE_BYTES);
+          const bytesRead = fs.readSync(fd, buf, 0, MAX_REPO_RULE_FILE_BYTES, 0);
+          content = buf.subarray(0, bytesRead).toString("utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+      } else {
+        content = fs.readFileSync(absPath, "utf8");
+      }
       hash.update(`${relPath}\0${content}\0`);
       count++;
     } catch {}
@@ -2023,37 +2143,43 @@ function computeRepoRulesEtag(repoDir) {
   return hash.digest("hex").slice(0, 16);
 }
 
-function bindRepository(workspacePath, { localPath, name, defaultBranch }) {
-  const absRepo = path.resolve(localPath);
-  if (!fs.existsSync(absRepo)) throw new Error(`Repository path not found: ${absRepo}`);
+function upsertBoundRepository(
+  workspacePath,
+  absRepo,
+  { name, remoteUrl, detectedBranch, remoteTimedOut = false, branchTimedOut = false, hasExplicitBranch = false }
+) {
   const db = openProjectDb(workspacePath);
-  let remoteUrl = null;
-  let detectedBranch = defaultBranch || "main";
-  try {
-    remoteUrl = execFileSync("git", ["-C", absRepo, "remote", "get-url", "origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  } catch {}
-  if (!defaultBranch) {
-    try {
-      const sym = execFileSync("git", ["-C", absRepo, "symbolic-ref", "--short", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-      if (sym) detectedBranch = sym;
-    } catch {}
-  }
-
   const ruleFiles = detectRepoRuleFiles(absRepo);
-  const claudeMdEtag = computeRepoRulesEtag(absRepo);
+  const claudeMdEtag = computeRepoRulesEtag(absRepo, ruleFiles);
 
-  const existing = db.prepare("SELECT repo_id FROM repositories WHERE local_path = ?").get(absRepo);
+  const existing = db.prepare("SELECT repo_id, remote_url, default_branch FROM repositories WHERE local_path = ?").get(absRepo);
   const repoId = existing ? existing.repo_id : `repo-${sha256Hex(absRepo).slice(0, 8)}`;
   const repoName = name || path.basename(absRepo);
+  const preserveRemote = remoteTimedOut ? 1 : 0;
+  const preserveBranch = (remoteTimedOut || branchTimedOut) && !hasExplicitBranch ? 1 : 0;
+  const insertRemoteUrl = preserveRemote ? (remoteUrl || existing?.remote_url || null) : remoteUrl;
+  const insertBranch = preserveBranch
+    ? (existing?.default_branch || detectedBranch || "main")
+    : (detectedBranch || "main");
   db.prepare(`
     INSERT INTO repositories (repo_id, name, local_path, remote_url, default_branch, claude_md_etag, added_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(repo_id) DO UPDATE SET
       name = excluded.name,
-      remote_url = excluded.remote_url,
-      default_branch = excluded.default_branch,
+      remote_url = CASE WHEN ? = 1 THEN COALESCE(excluded.remote_url, repositories.remote_url) ELSE excluded.remote_url END,
+      default_branch = CASE WHEN ? = 1 THEN COALESCE(NULLIF(repositories.default_branch, ''), excluded.default_branch) ELSE excluded.default_branch END,
       claude_md_etag = excluded.claude_md_etag
-  `).run(repoId, repoName, absRepo, remoteUrl, detectedBranch, claudeMdEtag, nowIso());
+  `).run(
+    repoId,
+    repoName,
+    absRepo,
+    insertRemoteUrl,
+    insertBranch,
+    claudeMdEtag,
+    nowIso(),
+    preserveRemote,
+    preserveBranch
+  );
 
   const row = db.prepare("SELECT * FROM repositories WHERE repo_id = ?").get(repoId);
   return {
@@ -2064,11 +2190,137 @@ function bindRepository(workspacePath, { localPath, name, defaultBranch }) {
   };
 }
 
+function bindRepository(workspacePath, payload = {}) {
+  const { localPath, name, defaultBranch } = payload && typeof payload === "object" ? payload : {};
+  let absRepo = normalizeAndValidateRepoPath(localPath);
+  const timeout = getGitMetadataTimeoutMs();
+  const env = gitExecEnv();
+
+  if (!fs.existsSync(path.join(absRepo, ".git"))) {
+    let topLevel = "";
+    try {
+      topLevel = execFileSync("git", ["-C", absRepo, "rev-parse", "--show-toplevel"], {
+        encoding: "utf8",
+        timeout,
+        env,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+    } catch (err) {
+      throw mapGitRevParseError(err, absRepo);
+    }
+    if (!topLevel) {
+      throw createHttpError(
+        `Not a Git repository: ${absRepo}. Provide a local directory containing a Git repository.`,
+        400
+      );
+    }
+    absRepo = canonicalizeExistingDir(path.resolve(topLevel));
+  }
+
+  const explicitName = typeof name === "string" ? name.trim() : "";
+  const explicitBranch = typeof defaultBranch === "string" ? defaultBranch.trim() : "";
+  let remoteUrl = null;
+  let remoteTimedOut = false;
+  let branchTimedOut = false;
+  let detectedBranch = explicitBranch || "main";
+  try {
+    const out = execFileSync("git", ["-C", absRepo, "remote", "get-url", "origin"], {
+      encoding: "utf8",
+      timeout,
+      env,
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    if (out) remoteUrl = out;
+  } catch (err) {
+    if (isGitTimeoutError(err)) remoteTimedOut = true;
+  }
+  if (!explicitBranch && !remoteTimedOut) {
+    try {
+      const sym = execFileSync("git", ["-C", absRepo, "symbolic-ref", "--short", "HEAD"], {
+        encoding: "utf8",
+        timeout,
+        env,
+        stdio: ["ignore", "pipe", "ignore"]
+      }).trim();
+      if (sym) detectedBranch = sym;
+    } catch (err) {
+      if (isGitTimeoutError(err)) branchTimedOut = true;
+    }
+  }
+
+  return upsertBoundRepository(workspacePath, absRepo, {
+    name: explicitName,
+    remoteUrl,
+    detectedBranch,
+    remoteTimedOut,
+    branchTimedOut,
+    hasExplicitBranch: Boolean(explicitBranch)
+  });
+}
+
+async function bindRepositoryAsync(workspacePath, payload = {}, options = {}) {
+  const { localPath, name, defaultBranch } = payload && typeof payload === "object" ? payload : {};
+  let absRepo = normalizeAndValidateRepoPath(localPath);
+  const { gitRunner, timeoutMs } = options && typeof options === "object" ? options : {};
+  const runGit =
+    typeof gitRunner === "function"
+      ? (args) => Promise.resolve(gitRunner(args))
+      : (args) => defaultGitRunnerAsync(args, { timeoutMs });
+
+  if (!fs.existsSync(path.join(absRepo, ".git"))) {
+    let topLevel = "";
+    try {
+      topLevel = String((await runGit(["-C", absRepo, "rev-parse", "--show-toplevel"])) || "").trim();
+    } catch (err) {
+      throw mapGitRevParseError(err, absRepo);
+    }
+    if (!topLevel) {
+      throw createHttpError(
+        `Not a Git repository: ${absRepo}. Provide a local directory containing a Git repository.`,
+        400
+      );
+    }
+    absRepo = canonicalizeExistingDir(path.resolve(topLevel));
+  }
+
+  const explicitName = typeof name === "string" ? name.trim() : "";
+  const explicitBranch = typeof defaultBranch === "string" ? defaultBranch.trim() : "";
+  let remoteUrl = null;
+  let remoteTimedOut = false;
+  let branchTimedOut = false;
+  let detectedBranch = explicitBranch || "main";
+  try {
+    const out = String((await runGit(["-C", absRepo, "remote", "get-url", "origin"])) || "").trim();
+    if (out) remoteUrl = out;
+  } catch (err) {
+    if (isGitTimeoutError(err)) remoteTimedOut = true;
+  }
+  if (!explicitBranch && !remoteTimedOut) {
+    try {
+      const sym = String((await runGit(["-C", absRepo, "symbolic-ref", "--short", "HEAD"])) || "").trim();
+      if (sym) detectedBranch = sym;
+    } catch (err) {
+      if (isGitTimeoutError(err)) branchTimedOut = true;
+    }
+  }
+
+  return upsertBoundRepository(workspacePath, absRepo, {
+    name: explicitName,
+    remoteUrl,
+    detectedBranch,
+    remoteTimedOut,
+    branchTimedOut,
+    hasExplicitBranch: Boolean(explicitBranch)
+  });
+}
+
 function listLinkedGitWorktrees(repoLocalPath) {
   if (!repoLocalPath || !fs.existsSync(repoLocalPath)) return [];
   try {
     const out = execFileSync("git", ["-C", repoLocalPath, "worktree", "list", "--porcelain"], {
       encoding: "utf8",
+      timeout: getGitMetadataTimeoutMs(),
+      env: gitExecEnv(),
       stdio: ["ignore", "pipe", "ignore"]
     });
     const paths = [];
@@ -2089,6 +2341,8 @@ function pruneGitWorktreesSafe(repoLocalPath) {
   try {
     execFileSync("git", ["-C", repoLocalPath, "worktree", "prune"], {
       encoding: "utf8",
+      timeout: getGitMetadataTimeoutMs(),
+      env: gitExecEnv(),
       stdio: ["ignore", "ignore", "ignore"]
     });
   } catch {}
@@ -2258,7 +2512,10 @@ function manageWorktree(workspacePath, { action, threadId, repoId, baseBranch, r
     if (newlyCreated) {
       const base = baseBranch || repo.default_branch || "HEAD";
       execFileSync("git", ["-C", repo.local_path, "worktree", "add", "-B", branchName, wtPath, base], {
-        encoding: "utf8"
+        encoding: "utf8",
+        timeout: GIT_WORKTREE_TIMEOUT_MS,
+        env: gitExecEnv(),
+        stdio: ["ignore", "pipe", "pipe"]
       });
     }
     worktreesMap[repo.repo_id] = {
@@ -2345,6 +2602,8 @@ function manageWorktree(workspacePath, { action, threadId, repoId, baseBranch, r
             try {
               execFileSync("git", ["-C", repoRow.local_path, "worktree", "remove", "--force", absTarget], {
                 encoding: "utf8",
+                timeout: GIT_WORKTREE_TIMEOUT_MS,
+                env: gitExecEnv(),
                 stdio: ["ignore", "pipe", "ignore"]
               });
             } catch {}
@@ -5453,21 +5712,30 @@ function defaultGhRunner(args, cwd) {
     cwd,
     encoding: "utf8",
     timeout: 8000,
+    env: { ...process.env, GH_PROMPT_DISABLED: "1" },
     stdio: ["ignore", "pipe", "ignore"]
   });
 }
 
 function defaultGhRunnerAsync(args, cwd) {
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       "gh",
       args,
-      { cwd, encoding: "utf8", timeout: 8000 },
+      {
+        cwd,
+        encoding: "utf8",
+        timeout: 8000,
+        env: { ...process.env, GH_PROMPT_DISABLED: "1" }
+      },
       (err, stdout) => {
         if (err) reject(err);
         else resolve(stdout);
       }
     );
+    try {
+      child.stdin?.end?.();
+    } catch {}
   });
 }
 
@@ -5892,15 +6160,18 @@ async function syncPullRequestsAsync(
   const updated = [];
 
   for (const repo of repos) {
-    try {
-      const listRaw = await ghRunner(GH_PR_LIST_ARGS, repo.local_path);
-      applyPrDiscovery(db, repo, threads, listRaw);
-    } catch {}
+    const repoExists = Boolean(repo.local_path && fs.existsSync(repo.local_path));
+    if (repoExists) {
+      try {
+        const listRaw = await ghRunner(GH_PR_LIST_ARGS, repo.local_path);
+        applyPrDiscovery(db, repo, threads, listRaw);
+      } catch {}
+    }
 
     const prs = db.prepare("SELECT * FROM pull_requests WHERE repo_id = ?").all(repo.repo_id);
     for (const pr of prs) {
       const currState = String(pr.state || "OPEN").toUpperCase();
-      if (currState === "MERGED" || currState === "CLOSED") {
+      if (currState === "MERGED" || currState === "CLOSED" || !repoExists) {
         updated.push(pr);
         continue;
       }
@@ -6773,6 +7044,7 @@ module.exports = {
   detectRepoRuleFiles,
   computeRepoRulesEtag,
   bindRepository,
+  bindRepositoryAsync,
   unbindRepository,
   manageWorktree,
   ensureThreadWorktreeIfNeeded,
